@@ -8,6 +8,7 @@ Money movement is unforgiving: balances must never drift, retries must never dou
 - **Integer minor units** — amounts are `int64` cents, never floats. No rounding drift, ever.
 - **Idempotency keys** — a retried payment is acknowledged, never applied twice.
 - **Append-only journal** — entries are immutable; corrections are reversing entries, preserving the full audit trail.
+- **Durable by default** — every mutation is write-ahead logged to an append-only journal file (CRC-checked, fsynced before acknowledgement) and replayed on startup, so balances and idempotency survive restarts and crashes.
 - **Multi-currency** — accounts are currency-scoped; cross-currency entries are rejected (FX is a separate, explicit step).
 - **Concurrency-safe** — a single mutex-guarded journal with race-detector-clean tests.
 
@@ -33,9 +34,39 @@ curl -XPOST localhost:8080/v1/transactions -d '{
 curl localhost:8080/v1/accounts/bob/balance
 ```
 
+## Persistence
+
+State is durable by default. On startup the server replays its journal —
+an append-only file of CRC-checked JSON records (`account_opened`,
+`transaction_posted`) — to rebuild accounts, balances and idempotency
+keys, then appends (and fsyncs) each new mutation *before* acknowledging
+it. A crash mid-write leaves a torn final record, which recovery detects,
+discards and truncates; acknowledged money movement is never lost. See
+[ADR 0001](docs/adr/0001-append-only-journal.md) for the design and why
+this comes before Postgres.
+
+| `PAYLEDGER_JOURNAL` | Behaviour |
+|---|---|
+| unset | journal at `./payledger.journal` |
+| a path | journal at that path (parent dirs created) |
+| `off` | in-memory only; state lost on exit |
+
+```bash
+PAYLEDGER_JOURNAL=/var/lib/payledger/journal.log go run ./cmd/payledger
+```
+
+Amounts cross the API as integer minor units; `internal/money` converts
+decimal strings to minor units (and back) with correct ISO 4217 exponents
+— including zero-decimal JPY/KRW and three-decimal KWD/BHD — rejecting
+excess precision instead of rounding.
+
 ## Roadmap
 
+Full 30-day plan in [docs/ROADMAP.md](docs/ROADMAP.md); daily progress in
+[BUILD_LOG.md](BUILD_LOG.md).
+
 - Day 1: ledger core, HTTP API, tests ✅
+- Day 2: durable append-only journal, crash recovery, money helpers ✅
 - Persistence (Postgres, transactional outbox)
 - Holds/authorisations (two-phase payments), refunds as reversing entries
 - Webhooks with signed payloads + retry/backoff
