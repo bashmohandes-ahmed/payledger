@@ -1,0 +1,61 @@
+# Roadmap
+
+Thirty days, one shipped increment per day, from ledger core to a payment
+platform a fintech team would recognise. Order matters: durability before
+features, correctness before scale.
+
+- [x] Day 1 — Double-entry core: balanced entries, integer minor units,
+      idempotency keys, currency-scoped accounts, HTTP API, race-clean tests.
+- [x] Day 2 — Durable persistence: append-only journal with CRC + fsync,
+      write-ahead logging, crash recovery with torn-tail handling, money
+      parse/format helpers with ISO 4217 exponents.
+- [ ] Day 3 — Postgres store: schema, migrations, transactional posting
+      (accounts/transactions/entries), journal import tool.
+- [ ] Day 4 — Transactional outbox: events written in the same transaction
+      as the posting, relay process publishing them.
+- [ ] Day 5 — Holds/authorisations: two-phase payments (reserve → capture
+      or release), available vs. posted balance.
+- [ ] Day 6 — Refunds and reversals as first-class reversing entries linked
+      to the original transaction.
+- [ ] Day 7 — API hardening: API keys, request IDs, structured errors,
+      rate limiting.
+- [ ] Day 8 — Webhooks: signed payloads (HMAC), retry with backoff,
+      delivery log.
+- [ ] Day 9 — Fees: fee accounts and configurable fee rules applied as
+      explicit entries, never hidden adjustments.
+- [ ] Day 10 — FX conversion: rate quotes with expiry, conversion as a
+      balanced multi-currency transaction through FX clearing accounts.
+- [ ] Day 11 — Limits and fraud checks: per-account velocity limits,
+      configurable rules, hold-for-review state.
+- [ ] Day 12 — OpenAPI spec + generated reference docs; contract tests
+      against the spec.
+- [ ] Day 13 — Go client SDK with idempotent-retry helpers.
+- [ ] Day 14 — TypeScript client SDK.
+- [ ] Day 15 — Python client SDK.
+- [ ] Day 16 — CLI tool: accounts, posting, balance, journal inspection
+      and verification.
+- [ ] Day 17 — Observability: Prometheus metrics, structured logging,
+      OpenTelemetry tracing.
+- [ ] Day 18 — Docker image + Compose stack (API, Postgres, relay).
+- [ ] Day 19 — Kubernetes manifests: deployment, probes, config, secrets
+      handling, horizontal scaling notes.
+- [ ] Day 20 — Load tests: sustained posting throughput and latency with
+      published, reproducible numbers.
+- [ ] Day 21 — Chaos tests: kill -9 mid-posting, disk-full and slow-disk
+      behaviour, recovery verification.
+- [ ] Day 22 — Reconciliation: balance snapshots, journal-vs-balances
+      audit job, drift detection.
+- [ ] Day 23 — Statements and exports: per-account statements (JSON/CSV),
+      date-range queries with pagination.
+- [ ] Day 24 — Scheduled/recurring payments.
+- [ ] Day 25 — Multi-tenancy: tenant-scoped accounts, keys and limits.
+- [ ] Day 26 — Admin dashboard: accounts, transactions, holds, webhook
+      deliveries.
+- [ ] Day 27 — Backup and restore: point-in-time recovery runbook, tested
+      restore drill.
+- [ ] Day 28 — Security review: threat model, dependency audit, fuzzing
+      the money parser and journal decoder.
+- [ ] Day 29 — Performance pass: profiling, batching where safe, benchmark
+      suite in CI.
+- [ ] Day 30 — v1.0 release: changelog, architecture overview, demo,
+      SLOs and runbooks.
