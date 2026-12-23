@@ -1,0 +1,123 @@
+package pgstore
+
+import (
+	"errors"
+	"strings"
+	"testing"
+	"testing/fstest"
+)
+
+func TestEmbeddedMigrationsAreWellFormed(t *testing.T) {
+	all, err := Migrations()
+	if err != nil {
+		t.Fatalf("Migrations: %v", err)
+	}
+	if len(all) != 2 {
+		t.Fatalf("got %d migrations, want 2 (0001 core, 0002 balances/guard)", len(all))
+	}
+	for i, m := range all {
+		if m.Version != i+1 {
+			t.Fatalf("migration %d has version %d; versions must be sequential from 1", i, m.Version)
+		}
+		if strings.TrimSpace(m.Up) == "" || strings.TrimSpace(m.Down) == "" {
+			t.Fatalf("migration %04d_%s has an empty up or down", m.Version, m.Name)
+		}
+		if len(m.Checksum) != 64 {
+			t.Fatalf("migration %04d checksum %q is not a sha256 hex string", m.Version, m.Checksum)
+		}
+	}
+	// The schema's load-bearing pieces, pinned so a careless edit to
+	// the SQL is caught in review rather than in production.
+	joined := all[0].Up + all[1].Up
+	for _, want := range []string{
+		"CREATE TABLE accounts",
+		"CREATE TABLE transactions",
+		"CREATE TABLE entries",
+		"idempotency_key TEXT NOT NULL UNIQUE",
+		"amount_minor   BIGINT NOT NULL CHECK (amount_minor <> 0)",
+		"CREATE TABLE account_balances",
+		"CREATE CONSTRAINT TRIGGER entries_must_balance",
+		"DEFERRABLE INITIALLY DEFERRED",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("embedded migrations missing %q", want)
+		}
+	}
+	if !strings.Contains(all[1].Down, "DROP TABLE IF EXISTS account_balances") {
+		t.Fatal("0002 down must drop account_balances")
+	}
+}
+
+func TestParseMigrationFilename(t *testing.T) {
+	v, name, dir, err := parseMigrationFilename("0003_outbox.up.sql")
+	if err != nil || v != 3 || name != "outbox" || dir != "up" {
+		t.Fatalf("parse = %d %q %q %v", v, name, dir, err)
+	}
+	for _, bad := range []string{
+		"outbox.up.sql", "0003_outbox.sql", "0003_Outbox.up.sql",
+		"0003_outbox.sideways.sql", "3_outbox.up.sql",
+	} {
+		if _, _, _, err := parseMigrationFilename(bad); err == nil {
+			t.Fatalf("parseMigrationFilename(%q) should fail", bad)
+		}
+	}
+}
+
+func TestLoadMigrationsRejectsUnpairedFiles(t *testing.T) {
+	fsys := fstest.MapFS{
+		"migrations/0001_core.up.sql": {Data: []byte("CREATE TABLE t (id INT);")},
+		// no down file: rollback would be improvised, refuse to load
+	}
+	if _, err := loadMigrations(fsys); err == nil {
+		t.Fatal("unpaired migration should be rejected")
+	}
+}
+
+func TestPlanMigrations(t *testing.T) {
+	all := []Migration{
+		{Version: 1, Name: "core", Up: "u1", Down: "d1", Checksum: "aaa"},
+		{Version: 2, Name: "balances", Up: "u2", Down: "d2", Checksum: "bbb"},
+	}
+
+	pending, err := PlanMigrations(all, nil)
+	if err != nil || len(pending) != 2 {
+		t.Fatalf("fresh database: pending=%v err=%v", pending, err)
+	}
+
+	pending, err = PlanMigrations(all, []AppliedMigration{{Version: 1, Name: "core", Checksum: "aaa"}})
+	if err != nil || len(pending) != 1 || pending[0].Version != 2 {
+		t.Fatalf("one applied: pending=%v err=%v", pending, err)
+	}
+
+	// Edited-after-applying migration: drift, refuse.
+	if _, err := PlanMigrations(all, []AppliedMigration{{Version: 1, Name: "core", Checksum: "EDITED"}}); !errors.Is(err, ErrMigrationDrift) {
+		t.Fatalf("checksum drift err = %v", err)
+	}
+	// Database newer than binary: drift, refuse.
+	if _, err := PlanMigrations(all, []AppliedMigration{{Version: 99, Name: "future", Checksum: "x"}}); !errors.Is(err, ErrMigrationDrift) {
+		t.Fatalf("unknown applied version err = %v", err)
+	}
+}
+
+func TestPlanDown(t *testing.T) {
+	all := []Migration{
+		{Version: 1, Name: "core", Up: "u1", Down: "d1", Checksum: "aaa"},
+		{Version: 2, Name: "balances", Up: "u2", Down: "d2", Checksum: "bbb"},
+	}
+	applied := []AppliedMigration{
+		{Version: 1, Name: "core", Checksum: "aaa"},
+		{Version: 2, Name: "balances", Checksum: "bbb"},
+	}
+	plan, err := PlanDown(all, applied, 0)
+	if err != nil || len(plan) != 2 || plan[0].Version != 2 || plan[1].Version != 1 {
+		t.Fatalf("PlanDown to 0 = %v, %v; want newest first", plan, err)
+	}
+	plan, err = PlanDown(all, applied, 1)
+	if err != nil || len(plan) != 1 || plan[0].Version != 2 {
+		t.Fatalf("PlanDown to 1 = %v, %v", plan, err)
+	}
+	plan, err = PlanDown(all, applied, 2)
+	if err != nil || len(plan) != 0 {
+		t.Fatalf("PlanDown to current = %v, %v; want empty", plan, err)
+	}
+}

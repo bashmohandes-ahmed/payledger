@@ -53,3 +53,45 @@ was verified — no placeholder features, no invented numbers.
   post 25.00 EUR, restart the server, balance and duplicate detection
   survive.
 - files: 14 in repo, race-detector test suite green
+
+## Day 3 — 2026-12-23: Postgres store, migrations, journal import
+
+- `internal/pgstore`: Postgres-backed store over `database/sql`,
+  driver-agnostic (stdlib only; pgx registers behind the `pgxdriver`
+  build tag, so the default build and test suite need no network).
+  Schema in embedded, checksummed up/down migrations: `accounts`,
+  `transactions` (`UNIQUE(idempotency_key)`), append-only `entries`,
+  maintained `account_balances`, and a deferred constraint trigger
+  that refuses to commit an unbalanced transaction. Posting is one
+  database transaction: lock touched accounts `FOR UPDATE` in ID
+  order, `INSERT ... ON CONFLICT (idempotency_key) DO NOTHING
+  RETURNING id` for exactly-once retries, one multi-row entries
+  insert, net balance deltas, commit. Entries are the source of
+  truth; `VerifyBalance` folds them against the maintained cache.
+  SQLSTATEs map to ledger/store errors without parsing messages.
+- Journal import: validates the Day 2 journal as a sequence (same
+  checks as crash recovery), then imports idempotently preserving
+  transaction IDs/timestamps; dry-run mode writes nothing; a torn
+  tail is reported and its acknowledged prefix imported.
+- Tools: `cmd/payledger-migrate` (list/status/apply/roll back) and
+  `cmd/payledger-import-journal`. `cmd/payledger` serves from
+  Postgres when `PAYLEDGER_DATABASE_URL` is set (schema checked at
+  startup, never auto-migrated, never silently falls back to the
+  journal); the journal default is unchanged. See
+  `docs/adr/0002-postgres-store.md` and `docs/postgres.md`.
+- Tests: validation incl. int64-overflow-safe zero-sum, SQL
+  generation/lock ordering/idempotency clauses, migration
+  parsing/planning/checksum-drift, SQLSTATE mapping, journal-import
+  dry-run/idempotency/torn-tail against a fake target and a real
+  journal file, store-selection wiring. Full suite green under
+  `go vet` and `go test ./... -race`, plus a smoke run (journal
+  server → import dry-run counts match; Postgres URL without a
+  driver fails fast with instructions).
+- Honest limit: no Postgres server was available in this
+  environment, so no live-Postgres result is claimed. The live
+  integration test (migrate up/down/up, post, duplicate, balance
+  verification, journal import) is gated on
+  `PAYLEDGER_TEST_DATABASE_URL` and skips cleanly without it; it
+  must run against a disposable database before real money trusts
+  this store (Day 18 Compose will make that one command).
+- files: 39 in repo (25 new today), race-detector test suite green

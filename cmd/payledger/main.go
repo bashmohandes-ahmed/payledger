@@ -13,15 +13,55 @@ import (
 	"time"
 
 	"github.com/bashmohandes-ahmed/payledger/internal/ledger"
+	"github.com/bashmohandes-ahmed/payledger/internal/pgstore"
 	"github.com/bashmohandes-ahmed/payledger/internal/store"
 )
 
+// ledgerService is the slice of ledger behaviour the HTTP API needs.
+// Two implementations sit behind it with identical domain semantics
+// and errors: the journal-backed in-memory ledger (default) and the
+// Postgres store (PAYLEDGER_DATABASE_URL). Handlers do not know or
+// care which one is serving.
+type ledgerService interface {
+	OpenAccount(ctx context.Context, id, currency string) error
+	Post(ctx context.Context, key, currency string, entries []ledger.Entry) (txID string, duplicate bool, err error)
+	Balance(ctx context.Context, account string) (int64, error)
+}
+
+// journalService adapts *ledger.Ledger; the context is unused because
+// journal writes are local fsyncs, not cancellable network calls.
+type journalService struct{ l *ledger.Ledger }
+
+func (j journalService) OpenAccount(_ context.Context, id, currency string) error {
+	return j.l.OpenAccount(id, currency)
+}
+func (j journalService) Post(_ context.Context, key, currency string, entries []ledger.Entry) (string, bool, error) {
+	return j.l.Post(key, currency, entries)
+}
+func (j journalService) Balance(_ context.Context, account string) (int64, error) {
+	return j.l.Balance(account)
+}
+
+// pgService adapts *pgstore.Store, passing the request context
+// through so a disconnected client cancels its database work.
+type pgService struct{ s *pgstore.Store }
+
+func (p pgService) OpenAccount(ctx context.Context, id, currency string) error {
+	return p.s.OpenAccount(ctx, id, currency)
+}
+func (p pgService) Post(ctx context.Context, key, currency string, entries []ledger.Entry) (string, bool, error) {
+	return p.s.Post(ctx, key, currency, entries)
+}
+func (p pgService) Balance(ctx context.Context, account string) (int64, error) {
+	return p.s.Balance(ctx, account)
+}
+
 func main() {
-	l, closeJournal, err := openLedger()
+	l, closeStore, err := openService(os.Getenv)
 	if err != nil {
 		log.Fatalf("payledger: %v", err)
 	}
-	defer closeJournal()
+	defer closeStore()
 
 	mux := http.NewServeMux()
 
@@ -34,7 +74,7 @@ func main() {
 			http.Error(w, `{"error":"id and currency required"}`, 422)
 			return
 		}
-		if err := l.OpenAccount(req.ID, req.Currency); err != nil {
+		if err := l.OpenAccount(r.Context(), req.ID, req.Currency); err != nil {
 			status := 422
 			if errors.Is(err, ledger.ErrAccountExists) {
 				status = 409
@@ -56,7 +96,7 @@ func main() {
 			http.Error(w, `{"error":"idempotency_key required"}`, 422)
 			return
 		}
-		id, dup, err := l.Post(req.IdempotencyKey, req.Currency, req.Entries)
+		id, dup, err := l.Post(r.Context(), req.IdempotencyKey, req.Currency, req.Entries)
 		if err != nil {
 			http.Error(w, `{"error":"`+err.Error()+`"}`, 422)
 			return
@@ -67,7 +107,7 @@ func main() {
 
 	mux.HandleFunc("GET /v1/accounts/{id}/balance", func(w http.ResponseWriter, r *http.Request) {
 		id := strings.TrimSpace(r.PathValue("id"))
-		b, err := l.Balance(id)
+		b, err := l.Balance(r.Context(), id)
 		if err != nil {
 			http.Error(w, `{"error":"unknown account"}`, 404)
 			return
@@ -98,22 +138,54 @@ func main() {
 	}
 }
 
-// openLedger builds the ledger according to PAYLEDGER_JOURNAL:
-//   - unset: ./payledger.journal (durable, the default — a ledger that
-//     forgets on restart is a demo, not a ledger)
-//   - "off": purely in-memory, state lost on exit
-//   - anything else: that path is the journal file
+// openService picks the store from the environment:
 //
-// An existing journal is replayed before serving, and the replay summary is
+//   - PAYLEDGER_DATABASE_URL set: Postgres (internal/pgstore). The
+//     schema must already be migrated (payledger-migrate); the server
+//     checks and refuses to start on a stale schema rather than
+//     migrating as a side effect of starting. This needs a driver
+//     compiled in (-tags pgxdriver, see docs/postgres.md); without
+//     one, startup fails with instructions instead of silently
+//     falling back to the journal and splitting the ledger in two.
+//   - otherwise PAYLEDGER_JOURNAL, exactly as Day 2: unset means
+//     ./payledger.journal (durable, the default), "off" means
+//     in-memory, anything else is the journal path.
+//
+// getenv is injected so the selection logic is unit-testable.
+func openService(getenv func(string) string) (ledgerService, func(), error) {
+	if dsn := getenv("PAYLEDGER_DATABASE_URL"); dsn != "" {
+		driver := getenv("PAYLEDGER_DATABASE_DRIVER")
+		if driver == "" {
+			driver = "pgx"
+		}
+		db, err := pgstore.OpenDB(driver, dsn)
+		if err != nil {
+			return nil, nil, err
+		}
+		pg := pgstore.New(db)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := pg.CheckMigrated(ctx); err != nil {
+			_ = db.Close()
+			return nil, nil, err
+		}
+		log.Println("payledger store: postgres (PAYLEDGER_DATABASE_URL)")
+		return pgService{s: pg}, func() { _ = db.Close() }, nil
+	}
+	return openJournalService(getenv)
+}
+
+// openJournalService is the Day 2 default: replay the journal, then
+// serve from memory with write-ahead logging. The replay summary is
 // logged so an operator can see recovery actually happened.
-func openLedger() (*ledger.Ledger, func(), error) {
-	path := os.Getenv("PAYLEDGER_JOURNAL")
+func openJournalService(getenv func(string) string) (ledgerService, func(), error) {
+	path := getenv("PAYLEDGER_JOURNAL")
 	if path == "" {
 		path = "./payledger.journal"
 	}
 	if path == "off" {
 		log.Println("payledger journal disabled (PAYLEDGER_JOURNAL=off); state is in-memory only")
-		return ledger.New(), func() {}, nil
+		return journalService{l: ledger.New()}, func() {}, nil
 	}
 
 	j, err := store.Open(path)
@@ -131,5 +203,5 @@ func openLedger() (*ledger.Ledger, func(), error) {
 		// it means the previous process died mid-write.
 		log.Printf("payledger journal %s: discarded torn tail record (previous crash mid-write?)", path)
 	}
-	return l, func() { _ = j.Close() }, nil
+	return journalService{l: l}, func() { _ = j.Close() }, nil
 }

@@ -1,0 +1,159 @@
+package pgstore
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/bashmohandes-ahmed/payledger/internal/ledger"
+)
+
+// Post applies a balanced transaction exactly once per idempotency
+// key, in a single database transaction:
+//
+//  1. lock every touched account row (in ID order, so concurrent
+//     postings cannot deadlock) and verify existence + currency;
+//  2. insert the transaction with ON CONFLICT (idempotency_key)
+//     DO NOTHING — a retry inserts nothing and reads back the
+//     original ID with duplicate=true;
+//  3. insert all entries in one statement;
+//  4. apply the net delta per account to the maintained balances;
+//  5. commit. The deferred balanced-entries trigger re-checks the
+//     zero-sum at commit as defence in depth.
+//
+// Either all of that commits or none of it does: there is no state
+// where entries exist without balances, or a key is consumed without
+// its money movement.
+func (s *Store) Post(ctx context.Context, key, currency string, entries []ledger.Entry) (txID string, duplicate bool, err error) {
+	id, err := newTransactionID()
+	if err != nil {
+		return "", false, err
+	}
+	return s.post(ctx, id, key, currency, entries, time.Now().UTC())
+}
+
+// PostImported is Post with a caller-supplied transaction ID and
+// timestamp, for journal import: history keeps the IDs and times it
+// was originally acknowledged with, so references to tx_000001 in
+// logs or client records still resolve after the move to Postgres.
+func (s *Store) PostImported(ctx context.Context, id, key, currency string, entries []ledger.Entry, createdAt time.Time) (txID string, duplicate bool, err error) {
+	if id == "" {
+		return "", false, errors.New("imported transaction id is empty")
+	}
+	return s.post(ctx, id, key, currency, entries, createdAt)
+}
+
+func (s *Store) post(ctx context.Context, id, key, currency string, entries []ledger.Entry, createdAt time.Time) (string, bool, error) {
+	if err := ValidatePost(key, currency, entries); err != nil {
+		return "", false, err
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", false, fmt.Errorf("begin posting: %w", MapError(err))
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := lockAndCheckAccounts(ctx, tx, currency, entries); err != nil {
+		return "", false, err
+	}
+
+	var insertedID string
+	err = tx.QueryRowContext(ctx, queryInsertTransaction, id, key, currency, createdAt).Scan(&insertedID)
+	if errors.Is(err, sql.ErrNoRows) {
+		// Idempotency key already present: this exact posting was
+		// applied before. Read back the original ID and report the
+		// duplicate; nothing in this transaction is committed.
+		var existingID string
+		if err := tx.QueryRowContext(ctx, queryTransactionIDByKey, key).Scan(&existingID); err != nil {
+			return "", false, fmt.Errorf("read duplicate transaction for key %q: %w", key, MapError(err))
+		}
+		return existingID, true, nil
+	}
+	if err != nil {
+		if IsUniqueViolation(err) {
+			// Not the key (that is ON CONFLICT-handled): the ID itself
+			// is taken by a different transaction.
+			return "", false, fmt.Errorf("%w: %s", ErrTransactionExists, id)
+		}
+		return "", false, fmt.Errorf("insert transaction: %w", MapError(err))
+	}
+
+	entriesSQL, args := insertEntriesQuery(insertedID, entries)
+	if _, err := tx.ExecContext(ctx, entriesSQL, args...); err != nil {
+		return "", false, fmt.Errorf("insert entries: %w", MapError(err))
+	}
+
+	for _, delta := range aggregateByAccount(entries) {
+		if _, err := tx.ExecContext(ctx, queryApplyBalanceDelta, delta.Account, currency, delta.Amount); err != nil {
+			return "", false, fmt.Errorf("update balance for %s: %w", delta.Account, MapError(err))
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		if IsCheckViolation(err) {
+			// The deferred trigger fired. ValidatePost already checks
+			// the sum, so reaching here means the two disagree — fail
+			// with the domain error either way.
+			return "", false, fmt.Errorf("%w (rejected by database balance guard)", ledger.ErrUnbalanced)
+		}
+		return "", false, fmt.Errorf("commit posting: %w", MapError(err))
+	}
+	return insertedID, false, nil
+}
+
+// lockAndCheckAccounts locks the touched account rows FOR UPDATE in ID
+// order and verifies each exists and is in the posting's currency.
+// Locking (rather than plain SELECT) serialises postings that share
+// an account, which keeps the maintained-balance updates race-free
+// and gives future features (holds, limits) a correct place to check
+// available balance.
+func lockAndCheckAccounts(ctx context.Context, tx *sql.Tx, currency string, entries []ledger.Entry) error {
+	ids := distinctAccounts(entries)
+	q, args := lockAccountsQuery(ids)
+	rows, err := tx.QueryContext(ctx, q, args...)
+	if err != nil {
+		return fmt.Errorf("lock accounts: %w", MapError(err))
+	}
+	defer rows.Close()
+
+	found := make(map[string]string, len(ids))
+	for rows.Next() {
+		var id, accCurrency string
+		if err := rows.Scan(&id, &accCurrency); err != nil {
+			return fmt.Errorf("scan locked account: %w", err)
+		}
+		found[id] = accCurrency
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("lock accounts: %w", MapError(err))
+	}
+	for _, id := range ids {
+		accCurrency, ok := found[id]
+		if !ok {
+			return fmt.Errorf("%w: %s", ledger.ErrUnknownAccount, id)
+		}
+		if accCurrency != currency {
+			return fmt.Errorf("%w: %s is %s, not %s",
+				ledger.ErrCurrencyMismatch, id, accCurrency, currency)
+		}
+	}
+	return nil
+}
+
+// newTransactionID returns an opaque random ID ("tx_" + 128 bits of
+// hex). Random rather than sequential: postings are concurrent and
+// multi-instance once Postgres is the store, and a sequence would
+// need coordination the ID does not otherwise require. Journal-era
+// sequential IDs are preserved on import via PostImported.
+func newTransactionID() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("generate transaction id: %w", err)
+	}
+	return "tx_" + hex.EncodeToString(b[:]), nil
+}

@@ -9,8 +9,10 @@ features, correctness before scale.
 - [x] Day 2 — Durable persistence: append-only journal with CRC + fsync,
       write-ahead logging, crash recovery with torn-tail handling, money
       parse/format helpers with ISO 4217 exponents.
-- [ ] Day 3 — Postgres store: schema, migrations, transactional posting
+- [x] Day 3 — Postgres store: schema, migrations, transactional posting
       (accounts/transactions/entries), journal import tool.
+      (Driver-agnostic over database/sql; live-Postgres integration
+      test gated on PAYLEDGER_TEST_DATABASE_URL — see ADR 0002.)
 - [ ] Day 4 — Transactional outbox: events written in the same transaction
       as the posting, relay process publishing them.
 - [ ] Day 5 — Holds/authorisations: two-phase payments (reserve → capture

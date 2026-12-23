@@ -55,6 +55,20 @@ this comes before Postgres.
 PAYLEDGER_JOURNAL=/var/lib/payledger/journal.log go run ./cmd/payledger
 ```
 
+### Postgres (optional)
+
+Set `PAYLEDGER_DATABASE_URL` and the same API serves from Postgres
+instead of the journal: accounts/transactions/entries tables,
+idempotency enforced by a UNIQUE constraint, posting in one database
+transaction with row-locked accounts and maintained balances, plus a
+deferred trigger that refuses unbalanced transactions at commit.
+Schema changes are explicit (`cmd/payledger-migrate`), and an
+existing journal imports idempotently (`cmd/payledger-import-journal
+-dry-run` first). The store is driver-agnostic over `database/sql`;
+the pgx driver compiles in behind a build tag so the default build
+stays dependency-free. Full runbook: [docs/postgres.md](docs/postgres.md);
+design: [ADR 0002](docs/adr/0002-postgres-store.md).
+
 Amounts cross the API as integer minor units; `internal/money` converts
 decimal strings to minor units (and back) with correct ISO 4217 exponents
 — including zero-decimal JPY/KRW and three-decimal KWD/BHD — rejecting
@@ -67,7 +81,8 @@ Full 30-day plan in [docs/ROADMAP.md](docs/ROADMAP.md); daily progress in
 
 - Day 1: ledger core, HTTP API, tests ✅
 - Day 2: durable append-only journal, crash recovery, money helpers ✅
-- Persistence (Postgres, transactional outbox)
+- Day 3: Postgres store — schema, migrations, transactional posting, journal import ✅
+- Transactional outbox
 - Holds/authorisations (two-phase payments), refunds as reversing entries
 - Webhooks with signed payloads + retry/backoff
 - FX conversion service, fees, limits & fraud checks
