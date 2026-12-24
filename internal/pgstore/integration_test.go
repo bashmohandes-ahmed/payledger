@@ -55,7 +55,7 @@ func TestIntegrationPostgresStore(t *testing.T) {
 	// Disposable database only: start from a clean schema, and prove
 	// down-then-up migrations work by rolling back and re-applying.
 	for _, stmt := range []string{
-		`DROP TABLE IF EXISTS entries, account_balances, transactions, accounts, schema_migrations CASCADE`,
+		`DROP TABLE IF EXISTS entries, account_balances, outbox_events, transactions, accounts, schema_migrations CASCADE`,
 		`DROP FUNCTION IF EXISTS payledger_check_transaction_balanced() CASCADE`,
 	} {
 		if _, err := db.ExecContext(ctx, stmt); err != nil {
@@ -66,8 +66,8 @@ func TestIntegrationPostgresStore(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Migrate: %v", err)
 	}
-	if len(applied) != 2 {
-		t.Fatalf("Migrate applied %v, want [1 2]", applied)
+	if len(applied) != 3 {
+		t.Fatalf("Migrate applied %v, want [1 2 3]", applied)
 	}
 	if again, err := s.Migrate(ctx); err != nil || len(again) != 0 {
 		t.Fatalf("second Migrate = %v, %v; want no-op", again, err)
@@ -135,9 +135,60 @@ func TestIntegrationPostgresStore(t *testing.T) {
 		t.Fatalf("bob balance after import = %d, want 2000", b)
 	}
 
+	// Outbox (Day 4): account_opened x2 + transaction_posted x1 were
+	// enqueued in their posting transactions. The duplicate retry,
+	// the failed posting and the journal import enqueued nothing.
+	stats, err := s.OutboxStats(ctx, time.Now().UTC())
+	if err != nil || stats.Pending != 3 || stats.Published != 0 {
+		t.Fatalf("OutboxStats = %+v, %v; want 3 pending", stats, err)
+	}
+	now := time.Now().UTC()
+	claimed, err := s.Claim(ctx, "integration-relay", 10, now, now.Add(time.Minute))
+	if err != nil || len(claimed) != 3 {
+		t.Fatalf("Claim = %d events, %v; want 3", len(claimed), err)
+	}
+	types := map[string]int{}
+	for _, ev := range claimed {
+		types[string(ev.Type)]++
+	}
+	if types["account_opened"] != 2 || types["transaction_posted"] != 1 {
+		t.Fatalf("claimed types = %v", types)
+	}
+	// A second relay cannot claim leased rows.
+	if again, err := s.Claim(ctx, "other-relay", 10, now, now.Add(time.Minute)); err != nil || len(again) != 0 {
+		t.Fatalf("second Claim = %d, %v; want 0 while leased", len(again), err)
+	}
+	// Settle one published, one failed (backoff), one dead-lettered;
+	// wrong-owner settle must lose the lease check.
+	if err := s.MarkPublished(ctx, claimed[0].ID, "other-relay", now); err == nil {
+		t.Fatal("MarkPublished by non-owner should fail")
+	}
+	if err := s.MarkPublished(ctx, claimed[0].ID, "integration-relay", now); err != nil {
+		t.Fatalf("MarkPublished: %v", err)
+	}
+	if err := s.MarkFailed(ctx, claimed[1].ID, "integration-relay",
+		errors.New("consumer down"), now.Add(time.Hour), false); err != nil {
+		t.Fatalf("MarkFailed: %v", err)
+	}
+	if err := s.MarkFailed(ctx, claimed[2].ID, "integration-relay",
+		errors.New("poison"), now, true); err != nil {
+		t.Fatalf("MarkFailed dead: %v", err)
+	}
+	dead, err := s.DeadLetters(ctx, 10)
+	if err != nil || len(dead) != 1 || dead[0].ID != claimed[2].ID {
+		t.Fatalf("DeadLetters = %+v, %v", dead, err)
+	}
+	if err := s.RequeueDeadLetter(ctx, claimed[2].ID, now); err != nil {
+		t.Fatalf("RequeueDeadLetter: %v", err)
+	}
+	stats, err = s.OutboxStats(ctx, now)
+	if err != nil || stats.Pending != 2 || stats.Published != 1 || stats.DeadLettered != 0 {
+		t.Fatalf("OutboxStats after settle = %+v, %v", stats, err)
+	}
+
 	// Roll everything back and re-apply: down migrations must work.
 	rolled, err := s.MigrateDown(ctx, 0)
-	if err != nil || len(rolled) != 2 {
+	if err != nil || len(rolled) != 3 {
 		t.Fatalf("MigrateDown = %v, %v", rolled, err)
 	}
 	if _, err := s.Migrate(ctx); err != nil {
