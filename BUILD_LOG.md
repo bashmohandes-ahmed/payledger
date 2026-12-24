@@ -95,3 +95,43 @@ was verified — no placeholder features, no invented numbers.
   must run against a disposable database before real money trusts
   this store (Day 18 Compose will make that one command).
 - files: 39 in repo (25 new today), race-detector test suite green
+
+## Day 4 — 2026-12-24: transactional outbox + relay
+
+- Migration `0003_outbox`: `outbox_events` (monotonic `seq`, versioned
+  JSONB payload, `UNIQUE(dedupe_key)` per ledger fact, claim lease
+  columns, attempts/backoff/dead-letter state, partial claim index).
+- `internal/outbox`: event types and payloads (`account_opened`,
+  `transaction_posted` with the full balanced entry set; the client
+  idempotency key is not broadcast), envelope for consumers,
+  exponential backoff with jitter, log and HTTP publishers, and the
+  relay: claim under lease, deliver in seq order, settle
+  lease-guarded, retry or dead-letter after max attempts, one poison
+  event never blocks the batch.
+- `internal/pgstore`: posting and account-opening enqueue their event
+  inside the same database transaction as entries/balances — event
+  exists iff the ledger change commits. Idempotent retries, failed
+  postings and journal import enqueue nothing (imported history is
+  not re-announced). Claim uses `FOR UPDATE SKIP LOCKED` so many
+  relays partition the queue; expired leases are reclaimable.
+  Operator surface: stats (pending/leased/published/dead, oldest
+  pending), dead-letter listing, explicit requeue.
+- `cmd/payledger-outbox-relay`: relay daemon (log/HTTP publisher),
+  `-once`, `-stats`, `-dead-letters`, `-requeue`. Requires
+  `PAYLEDGER_DATABASE_URL` and a migrated schema; never migrates
+  itself.
+- Honest limits: delivery is at-least-once (consumers deduplicate on
+  event ID) and ordering is per-relay, not global — see
+  `docs/adr/0003-transactional-outbox.md`. Journal/in-memory mode has
+  no outbox and produces no events; stated in `docs/outbox.md`, not
+  papered over. No Postgres server was available in this
+  environment, so no live-Postgres result is claimed: the gated
+  integration test now covers enqueue/no-event cases, two-owner
+  claim leasing, settle, dead-letter and requeue, and must run
+  against a disposable database before consumers trust these events.
+- Tests: event/payload/envelope construction, backoff doubling/cap/
+  jitter, relay ordering, failure→backoff→dead-letter, lease-lost,
+  publishers incl. HTTP non-2xx, relay CLI validation, claim/settle
+  SQL clauses. Full suite green under `go vet` and
+  `go test ./... -race`.
+- files: 55 in repo (16 new today), race-detector test suite green

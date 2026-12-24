@@ -11,6 +11,10 @@ Money movement is unforgiving: balances must never drift, retries must never dou
 - **Durable by default** — every mutation is write-ahead logged to an append-only journal file (CRC-checked, fsynced before acknowledgement) and replayed on startup, so balances and idempotency survive restarts and crashes.
 - **Multi-currency** — accounts are currency-scoped; cross-currency entries are rejected (FX is a separate, explicit step).
 - **Concurrency-safe** — a single mutex-guarded journal with race-detector-clean tests.
+- **Transactional outbox** (Postgres mode) — `account_opened` /
+  `transaction_posted` events written in the same transaction as the
+  ledger change, delivered at-least-once by a lease-claiming relay
+  with backoff and dead-letter handling.
 
 ## Why Go
 
@@ -69,6 +73,17 @@ the pgx driver compiles in behind a build tag so the default build
 stays dependency-free. Full runbook: [docs/postgres.md](docs/postgres.md);
 design: [ADR 0002](docs/adr/0002-postgres-store.md).
 
+### Transactional outbox (Postgres mode)
+
+Postings and account openings enqueue domain events in the same
+database transaction as the money movement — an event exists if and
+only if the posting committed — and `cmd/payledger-outbox-relay`
+delivers them (log lines or HTTP POST) at least once, with claim
+leases, exponential backoff and operator-requeueable dead letters.
+Journal/in-memory mode produces no events; that limit is stated, not
+hidden. Runbook: [docs/outbox.md](docs/outbox.md); design:
+[ADR 0003](docs/adr/0003-transactional-outbox.md).
+
 Amounts cross the API as integer minor units; `internal/money` converts
 decimal strings to minor units (and back) with correct ISO 4217 exponents
 — including zero-decimal JPY/KRW and three-decimal KWD/BHD — rejecting
@@ -82,7 +97,7 @@ Full 30-day plan in [docs/ROADMAP.md](docs/ROADMAP.md); daily progress in
 - Day 1: ledger core, HTTP API, tests ✅
 - Day 2: durable append-only journal, crash recovery, money helpers ✅
 - Day 3: Postgres store — schema, migrations, transactional posting, journal import ✅
-- Transactional outbox
+- Day 4: transactional outbox + relay (leases, backoff, dead-letter) ✅
 - Holds/authorisations (two-phase payments), refunds as reversing entries
 - Webhooks with signed payloads + retry/backoff
 - FX conversion service, fees, limits & fraud checks

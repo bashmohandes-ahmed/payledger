@@ -13,8 +13,10 @@ features, correctness before scale.
       (accounts/transactions/entries), journal import tool.
       (Driver-agnostic over database/sql; live-Postgres integration
       test gated on PAYLEDGER_TEST_DATABASE_URL — see ADR 0002.)
-- [ ] Day 4 — Transactional outbox: events written in the same transaction
+- [x] Day 4 — Transactional outbox: events written in the same transaction
       as the posting, relay process publishing them.
+      (Postgres mode only; at-least-once with leases/backoff/dead-letter;
+      live-Postgres test gated as Day 3 — see ADR 0003.)
 - [ ] Day 5 — Holds/authorisations: two-phase payments (reserve → capture
       or release), available vs. posted balance.
 - [ ] Day 6 — Refunds and reversals as first-class reversing entries linked
