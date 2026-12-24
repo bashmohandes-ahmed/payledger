@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/bashmohandes-ahmed/payledger/internal/ledger"
+	"github.com/bashmohandes-ahmed/payledger/internal/outbox"
 )
 
 // Post applies a balanced transaction exactly once per idempotency
@@ -22,7 +23,8 @@ import (
 //     original ID with duplicate=true;
 //  3. insert all entries in one statement;
 //  4. apply the net delta per account to the maintained balances;
-//  5. commit. The deferred balanced-entries trigger re-checks the
+//  5. enqueue the transaction_posted outbox event (Day 4);
+//  6. commit. The deferred balanced-entries trigger re-checks the
 //     zero-sum at commit as defence in depth.
 //
 // Either all of that commits or none of it does: there is no state
@@ -33,7 +35,7 @@ func (s *Store) Post(ctx context.Context, key, currency string, entries []ledger
 	if err != nil {
 		return "", false, err
 	}
-	return s.post(ctx, id, key, currency, entries, time.Now().UTC())
+	return s.post(ctx, id, key, currency, entries, time.Now().UTC(), true)
 }
 
 // PostImported is Post with a caller-supplied transaction ID and
@@ -44,10 +46,13 @@ func (s *Store) PostImported(ctx context.Context, id, key, currency string, entr
 	if id == "" {
 		return "", false, errors.New("imported transaction id is empty")
 	}
-	return s.post(ctx, id, key, currency, entries, createdAt)
+	// No outbox event: imported history was acknowledged in the
+	// journal era. Emitting transaction_posted now would announce
+	// old money movement as if it just happened.
+	return s.post(ctx, id, key, currency, entries, createdAt, false)
 }
 
-func (s *Store) post(ctx context.Context, id, key, currency string, entries []ledger.Entry, createdAt time.Time) (string, bool, error) {
+func (s *Store) post(ctx context.Context, id, key, currency string, entries []ledger.Entry, createdAt time.Time, emitOutbox bool) (string, bool, error) {
 	if err := ValidatePost(key, currency, entries); err != nil {
 		return "", false, err
 	}
@@ -91,6 +96,19 @@ func (s *Store) post(ctx context.Context, id, key, currency string, entries []le
 	for _, delta := range aggregateByAccount(entries) {
 		if _, err := tx.ExecContext(ctx, queryApplyBalanceDelta, delta.Account, currency, delta.Amount); err != nil {
 			return "", false, fmt.Errorf("update balance for %s: %w", delta.Account, MapError(err))
+		}
+	}
+
+	if emitOutbox {
+		// Same transaction as the entries and balances: the event
+		// exists if and only if the posting commits. A duplicate
+		// retry returned earlier and enqueues nothing.
+		ev, err := outbox.NewTransactionPosted(insertedID, currency, entries, createdAt)
+		if err != nil {
+			return "", false, err
+		}
+		if err := enqueueOutboxTx(ctx, tx, ev); err != nil {
+			return "", false, err
 		}
 	}
 

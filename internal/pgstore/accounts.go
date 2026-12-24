@@ -5,15 +5,19 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/bashmohandes-ahmed/payledger/internal/ledger"
+	"github.com/bashmohandes-ahmed/payledger/internal/outbox"
 )
 
 // OpenAccount creates an account and its zero balance row in one
-// transaction. Opening an existing ID is ledger.ErrAccountExists,
-// matching the in-memory ledger's semantics exactly.
+// transaction, enqueueing the account_opened outbox event in the
+// same transaction (Day 4). Opening an existing ID is
+// ledger.ErrAccountExists, matching the in-memory ledger's
+// semantics exactly, and enqueues nothing.
 func (s *Store) OpenAccount(ctx context.Context, id, currency string) error {
-	created, err := s.ensureAccount(ctx, id, currency)
+	created, err := s.ensureAccount(ctx, id, currency, true)
 	if err != nil {
 		return err
 	}
@@ -29,10 +33,12 @@ func (s *Store) OpenAccount(ctx context.Context, id, currency string) error {
 // conflict and returns ledger.ErrCurrencyMismatch, because silently
 // reusing it would post money into the wrong currency.
 func (s *Store) EnsureAccount(ctx context.Context, id, currency string) (created bool, err error) {
-	return s.ensureAccount(ctx, id, currency)
+	// No outbox event (journal import): the account was opened and
+	// acknowledged in the journal era, not just now.
+	return s.ensureAccount(ctx, id, currency, false)
 }
 
-func (s *Store) ensureAccount(ctx context.Context, id, currency string) (bool, error) {
+func (s *Store) ensureAccount(ctx context.Context, id, currency string, emitOutbox bool) (bool, error) {
 	if err := ValidateAccount(id, currency); err != nil {
 		return false, err
 	}
@@ -55,6 +61,15 @@ func (s *Store) ensureAccount(ctx context.Context, id, currency string) (bool, e
 		// exist without somewhere for its balance to live.
 		if _, err := tx.ExecContext(ctx, queryInsertBalanceRow, id, currency); err != nil {
 			return false, fmt.Errorf("insert balance row for %s: %w", id, MapError(err))
+		}
+		if emitOutbox {
+			ev, err := outbox.NewAccountOpened(id, currency, time.Now().UTC())
+			if err != nil {
+				return false, err
+			}
+			if err := enqueueOutboxTx(ctx, tx, ev); err != nil {
+				return false, err
+			}
 		}
 		if err := tx.Commit(); err != nil {
 			return false, fmt.Errorf("commit open account %s: %w", id, MapError(err))
