@@ -36,6 +36,13 @@ import (
 const (
 	RecordAccountOpened     = "account_opened"
 	RecordTransactionPosted = "transaction_posted"
+	// Hold lifecycle (Day 5). Each transition is one record, so a
+	// crash can never leave a capture's money movement journaled
+	// without the hold settling, or vice versa.
+	RecordHoldReserved = "hold_reserved"
+	RecordHoldCaptured = "hold_captured"
+	RecordHoldReleased = "hold_released"
+	RecordHoldExpired  = "hold_expired"
 )
 
 var (
@@ -58,15 +65,25 @@ type Entry struct {
 
 // Record is a single journal entry. Fields are used per Type:
 // account_opened uses AccountID+Currency, transaction_posted uses
-// TxID+IdempotencyKey+Currency+Entries.
+// TxID+IdempotencyKey+Currency+Entries. Hold records use HoldID,
+// AccountID (the reserved-from account), DestinationID, Amount
+// (reserved amount, or captured amount for hold_captured),
+// IdempotencyKey (reserve key, or capture key for hold_captured),
+// ExpiresAt (hold_reserved only) and, for hold_captured, TxID plus
+// the balanced Entries the capture posted — one record carries both
+// the state transition and the money movement, atomically.
 type Record struct {
-	Type           string    `json:"type"`
-	AccountID      string    `json:"account_id,omitempty"`
-	TxID           string    `json:"tx_id,omitempty"`
-	IdempotencyKey string    `json:"idempotency_key,omitempty"`
-	Currency       string    `json:"currency,omitempty"`
-	Entries        []Entry   `json:"entries,omitempty"`
-	Timestamp      time.Time `json:"timestamp"`
+	Type           string     `json:"type"`
+	AccountID      string     `json:"account_id,omitempty"`
+	DestinationID  string     `json:"destination_id,omitempty"`
+	HoldID         string     `json:"hold_id,omitempty"`
+	TxID           string     `json:"tx_id,omitempty"`
+	IdempotencyKey string     `json:"idempotency_key,omitempty"`
+	Currency       string     `json:"currency,omitempty"`
+	Amount         int64      `json:"amount_minor,omitempty"`
+	Entries        []Entry    `json:"entries,omitempty"`
+	ExpiresAt      *time.Time `json:"expires_at,omitempty"`
+	Timestamp      time.Time  `json:"timestamp"`
 }
 
 // envelope is the on-disk wrapper. Data stays raw so the CRC covers the

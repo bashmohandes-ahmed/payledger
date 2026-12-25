@@ -7,6 +7,9 @@
 //   - The journal is append-only; corrections are reversing entries.
 //   - With a journal attached, mutations are write-ahead logged (fsynced)
 //     before they are applied, so acknowledged state survives a crash.
+//   - Holds (Day 5, holds.go) reserve against available balance
+//     (posted minus active holds); capture posts a real balanced
+//     transaction, release/expiry frees the reservation.
 package ledger
 
 import (
@@ -30,6 +33,9 @@ var (
 	ErrZeroAmount       = errors.New("entry amount must be non-zero")
 	ErrEmptyAccountID   = errors.New("account id is empty")
 	ErrInvalidCurrency  = money.ErrInvalidCurrency
+	// ErrEmptyIdempotencyKey: a mutation without a key cannot be made
+	// exactly-once, so holds/captures refuse it rather than guess.
+	ErrEmptyIdempotencyKey = errors.New("idempotency key is empty")
 )
 
 type Account struct {
@@ -65,12 +71,18 @@ type JournalStore interface {
 }
 
 type Ledger struct {
-	mu       sync.Mutex
-	accounts map[string]Account
-	balances map[string]int64
-	journal  []Transaction
-	byKey    map[string]string // idempotency key -> transaction ID
-	seq      int
+	mu        sync.Mutex
+	accounts  map[string]Account
+	balances  map[string]int64
+	journal   []Transaction
+	byKey     map[string]string // idempotency key -> transaction ID
+	seq       int
+	holds     map[string]*Hold
+	holdByKey map[string]string // reserve idempotency key -> hold ID
+	holdSeq   int
+	// now is the clock hold expiry reads. A field (not a direct
+	// time.Now call) so tests can move time without sleeping.
+	now func() time.Time
 	// wal is nil for a purely in-memory ledger (New). When set, every
 	// mutation is appended (and fsynced by the store) before it is
 	// applied, so acknowledged state is always recoverable by replay.
@@ -80,9 +92,12 @@ type Ledger struct {
 // New returns an in-memory ledger with no persistence.
 func New() *Ledger {
 	return &Ledger{
-		accounts: map[string]Account{},
-		balances: map[string]int64{},
-		byKey:    map[string]string{},
+		accounts:  map[string]Account{},
+		balances:  map[string]int64{},
+		byKey:     map[string]string{},
+		holds:     map[string]*Hold{},
+		holdByKey: map[string]string{},
+		now:       func() time.Time { return time.Now().UTC() },
 	}
 }
 
@@ -183,6 +198,10 @@ func (l *Ledger) applyRecovered(rec store.Record) error {
 		}
 		return nil
 
+	case store.RecordHoldReserved, store.RecordHoldCaptured,
+		store.RecordHoldReleased, store.RecordHoldExpired:
+		return l.applyRecoveredHold(rec)
+
 	default:
 		return fmt.Errorf("unknown journal record type %q", rec.Type)
 	}
@@ -216,7 +235,7 @@ func (l *Ledger) OpenAccount(id, currency string) error {
 			Type:      store.RecordAccountOpened,
 			AccountID: id,
 			Currency:  currency,
-			Timestamp: time.Now().UTC(),
+			Timestamp: l.now(),
 		}
 		if err := l.wal.Append(rec); err != nil {
 			return fmt.Errorf("journal account_opened: %w", err)
@@ -254,12 +273,38 @@ func (l *Ledger) Post(key, currency string, entries []Entry) (txID string, dupli
 	if sum != 0 {
 		return "", false, ErrUnbalanced
 	}
+	// Holds guard: a direct posting may overdraw an account with no
+	// reservations (that is how external funding accounts work), but
+	// it may not spend funds an active hold has reserved — otherwise
+	// a capture could be honoured against money already gone. Due
+	// holds expire first so they stop reserving. Capture itself does
+	// not come through Post; it settles the hold in the same step.
+	touched := map[string]bool{}
+	for _, e := range entries {
+		touched[e.Account] = true
+	}
+	if err := l.expireDueLocked(l.now(), touched); err != nil {
+		return "", false, err
+	}
+	net := map[string]int64{}
+	for _, e := range entries {
+		net[e.Account] += e.Amount
+	}
+	for account, delta := range net {
+		// held == 0 accounts keep Day 1 semantics (direct postings may
+		// overdraw); the guard only protects reserved funds.
+		if held := l.heldLocked(account); delta < 0 && held > 0 && l.balances[account]+delta < held {
+			return "", false, fmt.Errorf(
+				"%w: posting would spend funds reserved by active holds on %s",
+				ErrInsufficientAvailable, account)
+		}
+	}
 	tx := Transaction{
 		ID:             fmt.Sprintf("tx_%06d", l.seq+1),
 		IdempotencyKey: key,
 		Currency:       currency,
 		Entries:        append([]Entry(nil), entries...),
-		CreatedAt:      time.Now().UTC(),
+		CreatedAt:      l.now(),
 	}
 	// Write-ahead, same as OpenAccount: journal first, mutate second. A
 	// failed append leaves balances, the idempotency map and the sequence
@@ -290,11 +335,17 @@ func (l *Ledger) Post(key, currency string, entries []Entry) (txID string, dupli
 	return tx.ID, false, nil
 }
 
+// Balance returns the posted balance: money that has actually moved.
+// For what an account can still spend or reserve, see Balances
+// (posted / held / available) in holds.go.
 func (l *Ledger) Balance(account string) (int64, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if _, ok := l.accounts[account]; !ok {
 		return 0, ErrUnknownAccount
+	}
+	if err := l.expireDueLocked(l.now(), map[string]bool{account: true}); err != nil {
+		return 0, err
 	}
 	return l.balances[account], nil
 }
