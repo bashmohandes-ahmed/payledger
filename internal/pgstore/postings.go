@@ -66,6 +66,11 @@ func (s *Store) post(ctx context.Context, id, key, currency string, entries []le
 	if err := lockAndCheckAccounts(ctx, tx, currency, entries); err != nil {
 		return "", false, err
 	}
+	if emitOutbox {
+		if err := checkHoldsGuard(ctx, tx, entries, createdAt); err != nil {
+			return "", false, err
+		}
+	}
 
 	var insertedID string
 	err = tx.QueryRowContext(ctx, queryInsertTransaction, id, key, currency, createdAt).Scan(&insertedID)
@@ -128,27 +133,13 @@ func (s *Store) post(ctx context.Context, id, key, currency string, entries []le
 // order and verifies each exists and is in the posting's currency.
 // Locking (rather than plain SELECT) serialises postings that share
 // an account, which keeps the maintained-balance updates race-free
-// and gives future features (holds, limits) a correct place to check
-// available balance.
+// and gives holds (Day 5) a correct place to check available
+// balance: reserve/capture/release take the same account locks.
 func lockAndCheckAccounts(ctx context.Context, tx *sql.Tx, currency string, entries []ledger.Entry) error {
 	ids := distinctAccounts(entries)
-	q, args := lockAccountsQuery(ids)
-	rows, err := tx.QueryContext(ctx, q, args...)
+	found, err := lockAccountRows(ctx, tx, ids)
 	if err != nil {
-		return fmt.Errorf("lock accounts: %w", MapError(err))
-	}
-	defer rows.Close()
-
-	found := make(map[string]string, len(ids))
-	for rows.Next() {
-		var id, accCurrency string
-		if err := rows.Scan(&id, &accCurrency); err != nil {
-			return fmt.Errorf("scan locked account: %w", err)
-		}
-		found[id] = accCurrency
-	}
-	if err := rows.Err(); err != nil {
-		return fmt.Errorf("lock accounts: %w", MapError(err))
+		return err
 	}
 	for _, id := range ids {
 		accCurrency, ok := found[id]
@@ -158,6 +149,66 @@ func lockAndCheckAccounts(ctx context.Context, tx *sql.Tx, currency string, entr
 		if accCurrency != currency {
 			return fmt.Errorf("%w: %s is %s, not %s",
 				ledger.ErrCurrencyMismatch, id, accCurrency, currency)
+		}
+	}
+	return nil
+}
+
+// lockAccountRows locks the given account rows FOR UPDATE (ids must
+// already be sorted and distinct, so concurrent transactions contend
+// in the same order and cannot deadlock) and returns id -> currency
+// for the rows that exist.
+func lockAccountRows(ctx context.Context, tx *sql.Tx, ids []string) (map[string]string, error) {
+	q, args := lockAccountsQuery(ids)
+	rows, err := tx.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("lock accounts: %w", MapError(err))
+	}
+	defer rows.Close()
+
+	found := make(map[string]string, len(ids))
+	for rows.Next() {
+		var id, accCurrency string
+		if err := rows.Scan(&id, &accCurrency); err != nil {
+			return nil, fmt.Errorf("scan locked account: %w", err)
+		}
+		found[id] = accCurrency
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("lock accounts: %w", MapError(err))
+	}
+	return found, nil
+}
+
+// checkHoldsGuard refuses a live posting that would spend funds an
+// active hold has reserved, mirroring the in-memory ledger: accounts
+// with no active holds keep the original semantics (direct postings
+// may overdraw, e.g. external funding accounts). Caller must hold
+// the account row locks, which serialise this against reserve and
+// capture. Journal import skips the guard: it replays history in
+// journal order, where the guard already ran live, and re-importing
+// an old debit must stay a duplicate no-op even if a newer hold is
+// now active.
+func checkHoldsGuard(ctx context.Context, tx *sql.Tx, entries []ledger.Entry, now time.Time) error {
+	for _, delta := range aggregateByAccount(entries) {
+		if delta.Amount >= 0 {
+			continue
+		}
+		var held int64
+		if err := tx.QueryRowContext(ctx, queryHeldSum, delta.Account, now).Scan(&held); err != nil {
+			return fmt.Errorf("held sum for %s: %w", delta.Account, MapError(err))
+		}
+		if held == 0 {
+			continue
+		}
+		var posted int64
+		if err := tx.QueryRowContext(ctx, queryBalance, delta.Account).Scan(&posted); err != nil {
+			return fmt.Errorf("balance for %s: %w", delta.Account, MapError(err))
+		}
+		if posted+delta.Amount < held {
+			return fmt.Errorf(
+				"%w: posting would spend funds reserved by active holds on %s",
+				ledger.ErrInsufficientAvailable, delta.Account)
 		}
 	}
 	return nil

@@ -3,6 +3,8 @@ package pgstore
 import (
 	"errors"
 	"fmt"
+
+	"github.com/bashmohandes-ahmed/payledger/internal/ledger"
 )
 
 // Store-level errors. Domain errors (unbalanced, unknown account,
@@ -23,7 +25,7 @@ var (
 	// ErrEmptyIdempotencyKey mirrors the HTTP layer's requirement: a
 	// posting without a key cannot be made exactly-once, so it is
 	// refused rather than applied best-effort.
-	ErrEmptyIdempotencyKey = errors.New("idempotency key is empty")
+	ErrEmptyIdempotencyKey = ledger.ErrEmptyIdempotencyKey
 	// ErrAmountOverflow means the entries' running sum overflowed
 	// int64 minor units. Checked explicitly: a wrapped sum could
 	// accidentally read as zero and pass the balance check.

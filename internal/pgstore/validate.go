@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"time"
 
 	"github.com/bashmohandes-ahmed/payledger/internal/ledger"
 	"github.com/bashmohandes-ahmed/payledger/internal/money"
@@ -89,4 +90,46 @@ func aggregateByAccount(entries []ledger.Entry) []ledger.Entry {
 		out = append(out, ledger.Entry{Account: id, Amount: net[id]})
 	}
 	return out
+}
+
+// ValidateReserveHold checks everything about a reservation that
+// does not need the database: key present, both accounts named and
+// distinct, positive amount, expiry in the future. Account
+// existence, currency agreement and available balance are checked
+// inside the reserve transaction, under the account row locks —
+// available balance is only meaningful while nobody else can change
+// it. now is injected so the expiry check is testable.
+func ValidateReserveHold(req ledger.ReserveHoldRequest, now time.Time) error {
+	if req.IdempotencyKey == "" {
+		return ErrEmptyIdempotencyKey
+	}
+	if req.AccountID == "" || req.DestinationID == "" {
+		return ledger.ErrEmptyAccountID
+	}
+	if req.AccountID == req.DestinationID {
+		return ledger.ErrHoldSameAccount
+	}
+	if req.Amount <= 0 {
+		return ledger.ErrInvalidHoldAmount
+	}
+	if req.ExpiresAt != nil && !req.ExpiresAt.After(now) {
+		return ledger.ErrHoldExpiryInPast
+	}
+	return nil
+}
+
+// ValidateCaptureHold checks a capture request's shape. Whether the
+// amount fits the hold needs the hold row, so that check lives in
+// the capture transaction under the hold's row lock.
+func ValidateCaptureHold(holdID, captureKey string, amount int64) error {
+	if holdID == "" {
+		return ledger.ErrUnknownHold
+	}
+	if captureKey == "" {
+		return ErrEmptyIdempotencyKey
+	}
+	if amount < 0 {
+		return ledger.ErrInvalidHoldAmount
+	}
+	return nil
 }
