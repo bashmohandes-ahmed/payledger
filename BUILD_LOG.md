@@ -135,3 +135,54 @@ was verified — no placeholder features, no invented numbers.
   SQL clauses. Full suite green under `go vet` and
   `go test ./... -race`.
 - files: 55 in repo (16 new today), race-detector test suite green
+
+## Day 5 — 2026-12-25: holds / authorisations (two-phase payments)
+
+- `internal/ledger` (`holds.go`): reserve → capture or release.
+  A hold names source, destination (fixed at reserve, like a card
+  auth), amount, currency, state (`active/captured/released/
+  expired`), reserve/capture idempotency keys, creation/expiry/
+  settlement times and the capture transaction link. Available
+  balance = posted − active unexpired holds; reserve checks
+  available, capture posts a real balanced transaction (partial
+  capture allowed, remainder released immediately, no second
+  capture), release frees funds, expiry is lazy-on-touch plus an
+  `ExpireHolds` sweep with an injectable clock. Direct postings
+  may still overdraw hold-free accounts but cannot spend reserved
+  funds. Retries return the original hold/transaction; settling a
+  settled hold the other way conflicts.
+- Journal: one record per transition (`hold_reserved/captured/
+  released/expired`); the capture record carries the balanced
+  entries, so recovery restores transition and money movement
+  atomically — active holds still reserve after restart, capture
+  retries still deduplicate, expired holds stay expired.
+- Postgres: migration `0004_holds` (state-consistency CHECKs,
+  UNIQUE reserve/capture keys, partial active/expiry indexes) and
+  `internal/pgstore/holds.go` with the same semantics: account
+  rows locked in ID order, then the hold row; available checked
+  under lock; capture's transaction, hold settlement and outbox
+  events (`hold_*`, plus `transaction_posted`) commit together.
+  Live postings gained the held-funds guard. Journal import now
+  carries holds across (IDs/timestamps preserved, no events,
+  sequence-validated in `PlanImport`).
+- API: `POST /v1/holds`, `POST /v1/holds/{id}/capture`,
+  `POST /v1/holds/{id}/release`, `GET /v1/holds/{id}`, and the
+  balance endpoint now returns posted/held/available
+  (`balance_minor` kept as the posted alias). Handlers extracted
+  to `cmd/payledger/handlers.go` with proper JSON errors and
+  404/409/422 mapping. See `docs/holds.md`, ADR 0004.
+- Tests: lifecycle, partial capture, release idempotency, expiry
+  lazy + sweep, available maths, over-reserve/over-capture,
+  double-settle conflicts, capture-key reuse, posting guard, 50
+  concurrent reservations never over-reserving, journal recovery
+  and journal-failure atomicity, record round-trips, outbox hold
+  payloads, hold SQL clauses, migration shape, hold journal
+  import, HTTP flow end to end. Full suite green under `go vet`
+  and `go test ./... -race`.
+- Honest limit: no Postgres server was available in this
+  environment, so no live-Postgres result is claimed. The gated
+  integration test now covers the hold lifecycle, posting guard,
+  expiry sweep and hold outbox counts against a disposable
+  database (`PAYLEDGER_TEST_DATABASE_URL`); it must run before
+  real money trusts Postgres holds.
+- files: 68 in repo (13 new today), race-detector test suite green

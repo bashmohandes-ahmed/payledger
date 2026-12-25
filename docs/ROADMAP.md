@@ -17,8 +17,10 @@ features, correctness before scale.
       as the posting, relay process publishing them.
       (Postgres mode only; at-least-once with leases/backoff/dead-letter;
       live-Postgres test gated as Day 3 — see ADR 0003.)
-- [ ] Day 5 — Holds/authorisations: two-phase payments (reserve → capture
+- [x] Day 5 — Holds/authorisations: two-phase payments (reserve → capture
       or release), available vs. posted balance.
+      (Partial capture releases the remainder; lazy expiry + sweep;
+      both stores, hold outbox events in Postgres mode — see ADR 0004.)
 - [ ] Day 6 — Refunds and reversals as first-class reversing entries linked
       to the original transaction.
 - [ ] Day 7 — API hardening: API keys, request IDs, structured errors,

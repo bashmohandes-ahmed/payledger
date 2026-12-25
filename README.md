@@ -15,6 +15,11 @@ Money movement is unforgiving: balances must never drift, retries must never dou
   `transaction_posted` events written in the same transaction as the
   ledger change, delivered at-least-once by a lease-claiming relay
   with backoff and dead-letter handling.
+- **Holds / authorisations** — two-phase payments: reserve against
+  available balance (posted − active holds), then capture all or
+  part (capture posts a real balanced transaction, remainder
+  released) or release; optional expiry. Same semantics in journal
+  and Postgres modes — see [docs/holds.md](docs/holds.md).
 
 ## Why Go
 
@@ -36,6 +41,13 @@ curl -XPOST localhost:8080/v1/transactions -d '{
   "idempotency_key":"pay-123","currency":"EUR",
   "entries":[{"account":"alice","amount":-2500},{"account":"bob","amount":2500}]}'
 curl localhost:8080/v1/accounts/bob/balance
+# two-phase: reserve 10.00 of bob's money for alice, capture 4.00
+curl -XPOST localhost:8080/v1/holds -d '{
+  "idempotency_key":"auth-1","account":"bob","destination":"alice",
+  "amount_minor":1000}'
+curl localhost:8080/v1/accounts/bob/balance   # posted/held/available
+curl -XPOST localhost:8080/v1/holds/<hold-id>/capture -d '{
+  "idempotency_key":"cap-1","amount_minor":400}'
 ```
 
 ## Persistence
@@ -98,7 +110,8 @@ Full 30-day plan in [docs/ROADMAP.md](docs/ROADMAP.md); daily progress in
 - Day 2: durable append-only journal, crash recovery, money helpers ✅
 - Day 3: Postgres store — schema, migrations, transactional posting, journal import ✅
 - Day 4: transactional outbox + relay (leases, backoff, dead-letter) ✅
-- Holds/authorisations (two-phase payments), refunds as reversing entries
+- Day 5: holds/authorisations — reserve/capture/release, available vs posted ✅
+- Refunds as reversing entries
 - Webhooks with signed payloads + retry/backoff
 - FX conversion service, fees, limits & fraud checks
 - Load tests with published numbers, OpenAPI spec, Docker/Kubernetes

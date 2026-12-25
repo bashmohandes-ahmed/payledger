@@ -17,12 +17,18 @@ Design rationale: [ADR 0003](adr/0003-transactional-outbox.md).
 | Type | Aggregate | Emitted when |
 |---|---|---|
 | `account_opened` | account | `OpenAccount` creates the account |
-| `transaction_posted` | transaction | `Post` commits a new transaction |
+| `transaction_posted` | transaction | `Post` commits a new transaction (capture included) |
+| `hold_reserved` | hold | `ReserveHold` earmarks funds (Day 5) |
+| `hold_captured` | hold | capture settles a hold; payload links the capture transaction |
+| `hold_released` | hold | `ReleaseHold` frees a reservation |
+| `hold_expired` | hold | a due hold is materialised expired (on touch or sweep) |
 
 Not emitted: idempotent retries (the original event already exists),
-failed postings (nothing committed), and journal import
-(`PostImported`/`EnsureAccount` — history acknowledged in the
-journal era is not re-announced).
+failed postings/reservations (nothing committed), and journal import
+(`PostImported`/`EnsureAccount`/hold import — history acknowledged in
+the journal era is not re-announced). `hold_expired` can lag the
+expiry instant until the account is touched or `ExpireHolds` sweeps;
+the payload's `expires_at` is the effective time.
 
 Delivered envelope (JSON; payload `version: 1`, amounts in integer
 minor units):

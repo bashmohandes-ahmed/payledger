@@ -46,6 +46,7 @@ it is for disposable environments, not live ledgers.
 | `0001_accounts_transactions_entries` | accounts, transactions (`UNIQUE(idempotency_key)`), entries (append-only, non-zero minor units) |
 | `0002_balances_and_balance_guard` | maintained `account_balances` (backfilled from entries) + deferred trigger enforcing zero-sum per transaction at commit |
 | `0003_outbox` | `outbox_events` transactional outbox (Day 4): events enqueued in the posting transaction, relay-claimed under lease — see [docs/outbox.md](outbox.md) |
+| `0004_holds` | `holds` authorisations (Day 5): reserve/capture/release/expire, available = posted − active holds — see [docs/holds.md](holds.md) |
 
 ## 3. Import an existing journal
 
