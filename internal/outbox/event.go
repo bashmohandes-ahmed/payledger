@@ -28,6 +28,12 @@ type EventType string
 const (
 	EventAccountOpened     EventType = "account_opened"
 	EventTransactionPosted EventType = "transaction_posted"
+	// Hold lifecycle (Day 5). Capture also emits transaction_posted
+	// for the money movement; hold_captured links the two.
+	EventHoldReserved EventType = "hold_reserved"
+	EventHoldCaptured EventType = "hold_captured"
+	EventHoldReleased EventType = "hold_released"
+	EventHoldExpired  EventType = "hold_expired"
 )
 
 // Aggregate types: what the event is about. A transaction_posted
@@ -36,6 +42,7 @@ const (
 const (
 	AggregateAccount     = "account"
 	AggregateTransaction = "transaction"
+	AggregateHold        = "hold"
 )
 
 // PayloadVersion is stamped into every payload so consumers can
@@ -197,4 +204,59 @@ func MarshalEnvelope(ev Event) ([]byte, error) {
 		AggregateType: ev.AggregateType, AggregateID: ev.AggregateID,
 		CreatedAt: ev.CreatedAt, Attempt: ev.Attempts + 1, Payload: ev.Payload,
 	})
+}
+
+// HoldPayload is the payload for every hold_* event (version 1): the
+// hold as it stands after the transition, so a consumer tracking
+// authorisations needs no follow-up read. Reserve/capture
+// idempotency keys are client retry tokens and, like posting keys,
+// are not broadcast.
+type HoldPayload struct {
+	Version        int        `json:"version"`
+	HoldID         string     `json:"hold_id"`
+	AccountID      string     `json:"account_id"`
+	DestinationID  string     `json:"destination_id"`
+	Amount         int64      `json:"amount_minor"`
+	CapturedAmount int64      `json:"captured_amount_minor"`
+	Currency       string     `json:"currency"`
+	State          string     `json:"state"`
+	ExpiresAt      *time.Time `json:"expires_at,omitempty"`
+	CaptureTxID    string     `json:"capture_transaction_id,omitempty"`
+	OccurredAt     time.Time  `json:"occurred_at"`
+}
+
+// NewHoldReserved / NewHoldCaptured / NewHoldReleased /
+// NewHoldExpired build the lifecycle events. The dedupe key is one
+// per transition per hold, so a retried reserve/capture/release
+// (which returns before enqueueing) can never double-notify, and a
+// lazy expiry materialised twice collides instead of duplicating.
+func NewHoldReserved(h ledger.Hold, at time.Time) (Event, error) {
+	return newHoldEvent(EventHoldReserved, h, at)
+}
+
+func NewHoldCaptured(h ledger.Hold, at time.Time) (Event, error) {
+	return newHoldEvent(EventHoldCaptured, h, at)
+}
+
+func NewHoldReleased(h ledger.Hold, at time.Time) (Event, error) {
+	return newHoldEvent(EventHoldReleased, h, at)
+}
+
+func NewHoldExpired(h ledger.Hold, at time.Time) (Event, error) {
+	return newHoldEvent(EventHoldExpired, h, at)
+}
+
+func newHoldEvent(typ EventType, h ledger.Hold, at time.Time) (Event, error) {
+	payload, err := json.Marshal(HoldPayload{
+		Version: PayloadVersion, HoldID: h.ID,
+		AccountID: h.AccountID, DestinationID: h.DestinationID,
+		Amount: h.Amount, CapturedAmount: h.CapturedAmount,
+		Currency: h.Currency, State: string(h.State),
+		ExpiresAt: h.ExpiresAt, CaptureTxID: h.CaptureTxID,
+		OccurredAt: at,
+	})
+	if err != nil {
+		return Event{}, fmt.Errorf("marshal %s payload: %w", typ, err)
+	}
+	return newEvent(typ, AggregateHold, h.ID, string(typ)+":"+h.ID, payload, at)
 }
