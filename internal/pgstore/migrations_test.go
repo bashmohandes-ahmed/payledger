@@ -12,8 +12,8 @@ func TestEmbeddedMigrationsAreWellFormed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Migrations: %v", err)
 	}
-	if len(all) != 3 {
-		t.Fatalf("got %d migrations, want 3 (0001 core, 0002 balances/guard, 0003 outbox)", len(all))
+	if len(all) != 4 {
+		t.Fatalf("got %d migrations, want 4 (0001 core, 0002 balances/guard, 0003 outbox, 0004 holds)", len(all))
 	}
 	for i, m := range all {
 		if m.Version != i+1 {
@@ -28,7 +28,7 @@ func TestEmbeddedMigrationsAreWellFormed(t *testing.T) {
 	}
 	// The schema's load-bearing pieces, pinned so a careless edit to
 	// the SQL is caught in review rather than in production.
-	joined := all[0].Up + all[1].Up + all[2].Up
+	joined := all[0].Up + all[1].Up + all[2].Up + all[3].Up
 	for _, want := range []string{
 		"CREATE TABLE accounts",
 		"CREATE TABLE transactions",
@@ -41,6 +41,11 @@ func TestEmbeddedMigrationsAreWellFormed(t *testing.T) {
 		"CREATE TABLE outbox_events",
 		"dedupe_key       TEXT NOT NULL UNIQUE",
 		"WHERE published_at IS NULL AND dead_lettered_at IS NULL",
+		"CREATE TABLE holds",
+		"state                  TEXT NOT NULL DEFAULT 'active'",
+		"capture_idempotency_key TEXT UNIQUE",
+		"captured_amount_minor <= amount_minor",
+		"WHERE state = 'active'",
 	} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("embedded migrations missing %q", want)
@@ -51,6 +56,9 @@ func TestEmbeddedMigrationsAreWellFormed(t *testing.T) {
 	}
 	if !strings.Contains(all[2].Down, "DROP TABLE IF EXISTS outbox_events") {
 		t.Fatal("0003 down must drop outbox_events")
+	}
+	if !strings.Contains(all[3].Down, "DROP TABLE IF EXISTS holds") {
+		t.Fatal("0004 down must drop holds")
 	}
 }
 

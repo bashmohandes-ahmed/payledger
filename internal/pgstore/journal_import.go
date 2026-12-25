@@ -16,6 +16,11 @@ import (
 type ImportTarget interface {
 	EnsureAccount(ctx context.Context, id, currency string) (created bool, err error)
 	PostImported(ctx context.Context, id, key, currency string, entries []ledger.Entry, createdAt time.Time) (txID string, duplicate bool, err error)
+	// Hold import (Day 5): preserve hold IDs, capture transaction
+	// IDs and timestamps; emit no outbox events.
+	ReserveHoldImported(ctx context.Context, h ledger.Hold) (duplicate bool, err error)
+	CaptureHoldImported(ctx context.Context, holdID, captureKey, txID string, amount int64, at time.Time) (duplicate bool, err error)
+	SettleHoldImported(ctx context.Context, holdID string, state ledger.HoldState, at time.Time) (duplicate bool, err error)
 }
 
 // Compile-time proof the real store can be an import target.
@@ -30,6 +35,10 @@ type ImportReport struct {
 	TransactionsSeen  int  // transaction_posted records in the journal
 	TransactionsAdded int  // actually inserted
 	TransactionsDup   int  // already present by idempotency key
+	HoldsPlanned      int  // hold_reserved records in the journal
+	HoldsAdded        int  // actually inserted
+	HoldsDup          int  // already present by reserve key
+	HoldSettlements   int  // capture/release/expire records seen
 	TruncatedTail     bool // journal ended in a torn/corrupt record
 	DryRun            bool
 }
@@ -51,6 +60,16 @@ func PlanImport(records []store.Record) (ImportReport, error) {
 	var rep ImportReport
 	accounts := map[string]string{} // id -> currency
 	keys := map[string]bool{}
+	balances := map[string]int64{}
+	type plannedHold struct {
+		account, destination, currency string
+		amount                         int64
+		state                          ledger.HoldState
+		expiresAt                      *time.Time
+	}
+	holds := map[string]*plannedHold{}
+	holdKeys := map[string]bool{}
+	captureKeys := map[string]bool{}
 	for i, rec := range records {
 		rep.Records++
 		switch rec.Type {
@@ -79,6 +98,9 @@ func PlanImport(records []store.Record) (ImportReport, error) {
 			}
 			keys[rec.IdempotencyKey] = true
 			for _, e := range entries {
+				balances[e.Account] += e.Amount
+			}
+			for _, e := range entries {
 				currency, ok := accounts[e.Account]
 				if !ok {
 					return rep, fmt.Errorf("journal record %d (%s): %w: %s (not opened earlier in journal)",
@@ -90,6 +112,88 @@ func PlanImport(records []store.Record) (ImportReport, error) {
 				}
 			}
 			rep.TransactionsSeen++
+
+		case store.RecordHoldReserved:
+			if rec.HoldID == "" || rec.IdempotencyKey == "" {
+				return rep, fmt.Errorf("journal record %d: hold_reserved missing hold id or key", i+1)
+			}
+			if holds[rec.HoldID] != nil || holdKeys[rec.IdempotencyKey] {
+				return rep, fmt.Errorf("journal record %d: duplicate hold or reserve key %q in journal", i+1, rec.IdempotencyKey)
+			}
+			src, ok := accounts[rec.AccountID]
+			if !ok {
+				return rep, fmt.Errorf("journal record %d: %w: %s (not opened earlier in journal)", i+1, ledger.ErrUnknownAccount, rec.AccountID)
+			}
+			dst, ok := accounts[rec.DestinationID]
+			if !ok {
+				return rep, fmt.Errorf("journal record %d: %w: %s (not opened earlier in journal)", i+1, ledger.ErrUnknownAccount, rec.DestinationID)
+			}
+			if src != rec.Currency || dst != rec.Currency {
+				return rep, fmt.Errorf("journal record %d: %w: hold %s is %s", i+1, ledger.ErrCurrencyMismatch, rec.HoldID, rec.Currency)
+			}
+			if rec.Amount <= 0 {
+				return rep, fmt.Errorf("journal record %d: %w", i+1, ledger.ErrInvalidHoldAmount)
+			}
+			if rec.AccountID == rec.DestinationID {
+				return rep, fmt.Errorf("journal record %d: %w", i+1, ledger.ErrHoldSameAccount)
+			}
+			var held int64
+			for _, h := range holds {
+				if h.account == rec.AccountID && h.state == ledger.HoldActive &&
+					(h.expiresAt == nil || h.expiresAt.After(rec.Timestamp)) {
+					held += h.amount
+				}
+			}
+			if rec.Amount > balances[rec.AccountID]-held {
+				return rep, fmt.Errorf("journal record %d: %w: hold %s exceeds available balance", i+1, ledger.ErrInsufficientAvailable, rec.HoldID)
+			}
+			holds[rec.HoldID] = &plannedHold{
+				account: rec.AccountID, destination: rec.DestinationID,
+				currency: rec.Currency, amount: rec.Amount,
+				state: ledger.HoldActive, expiresAt: rec.ExpiresAt,
+			}
+			holdKeys[rec.IdempotencyKey] = true
+			rep.HoldsPlanned++
+
+		case store.RecordHoldCaptured:
+			h := holds[rec.HoldID]
+			if h == nil {
+				return rep, fmt.Errorf("journal record %d: %w: %s (not reserved earlier in journal)", i+1, ledger.ErrUnknownHold, rec.HoldID)
+			}
+			if h.state != ledger.HoldActive {
+				return rep, fmt.Errorf("journal record %d: %w: capture of %s hold %s", i+1, ledger.ErrHoldNotActive, h.state, rec.HoldID)
+			}
+			if rec.Amount <= 0 || rec.Amount > h.amount {
+				return rep, fmt.Errorf("journal record %d: %w: hold %s captured %d of %d", i+1, ledger.ErrCaptureExceedsHold, rec.HoldID, rec.Amount, h.amount)
+			}
+			if captureKeys[rec.IdempotencyKey] {
+				return rep, fmt.Errorf("journal record %d: %w", i+1, ledger.ErrCaptureKeyReused)
+			}
+			if len(rec.Entries) != 2 || rec.Entries[0].Account != h.account ||
+				rec.Entries[0].Amount != -rec.Amount || rec.Entries[1].Account != h.destination ||
+				rec.Entries[1].Amount != rec.Amount {
+				return rep, fmt.Errorf("journal record %d: hold_captured entries do not match hold %s", i+1, rec.HoldID)
+			}
+			captureKeys[rec.IdempotencyKey] = true
+			balances[h.account] -= rec.Amount
+			balances[h.destination] += rec.Amount
+			h.state = ledger.HoldCaptured
+			rep.HoldSettlements++
+
+		case store.RecordHoldReleased, store.RecordHoldExpired:
+			h := holds[rec.HoldID]
+			if h == nil {
+				return rep, fmt.Errorf("journal record %d: %w: %s (not reserved earlier in journal)", i+1, ledger.ErrUnknownHold, rec.HoldID)
+			}
+			if h.state != ledger.HoldActive {
+				return rep, fmt.Errorf("journal record %d: %w: %s of %s hold %s", i+1, ledger.ErrHoldNotActive, rec.Type, h.state, rec.HoldID)
+			}
+			if rec.Type == store.RecordHoldReleased {
+				h.state = ledger.HoldReleased
+			} else {
+				h.state = ledger.HoldExpired
+			}
+			rep.HoldSettlements++
 
 		default:
 			return rep, fmt.Errorf("journal record %d: unknown record type %q", i+1, rec.Type)
@@ -155,6 +259,35 @@ func ImportJournal(ctx context.Context, journal *store.Journal, target ImportTar
 				rep.TransactionsDup++
 			} else {
 				rep.TransactionsAdded++
+			}
+		case store.RecordHoldReserved:
+			duplicate, err := target.ReserveHoldImported(ctx, ledger.Hold{
+				ID: rec.HoldID, AccountID: rec.AccountID,
+				DestinationID: rec.DestinationID, Amount: rec.Amount,
+				Currency: rec.Currency, State: ledger.HoldActive,
+				IdempotencyKey: rec.IdempotencyKey,
+				CreatedAt:      rec.Timestamp, ExpiresAt: rec.ExpiresAt,
+			})
+			if err != nil {
+				return rep, fmt.Errorf("import hold %s: %w", rec.HoldID, err)
+			}
+			if duplicate {
+				rep.HoldsDup++
+			} else {
+				rep.HoldsAdded++
+			}
+		case store.RecordHoldCaptured:
+			if _, err := target.CaptureHoldImported(ctx, rec.HoldID,
+				rec.IdempotencyKey, rec.TxID, rec.Amount, rec.Timestamp); err != nil {
+				return rep, fmt.Errorf("import capture of hold %s: %w", rec.HoldID, err)
+			}
+		case store.RecordHoldReleased, store.RecordHoldExpired:
+			state := ledger.HoldReleased
+			if rec.Type == store.RecordHoldExpired {
+				state = ledger.HoldExpired
+			}
+			if _, err := target.SettleHoldImported(ctx, rec.HoldID, state, rec.Timestamp); err != nil {
+				return rep, fmt.Errorf("import settlement of hold %s: %w", rec.HoldID, err)
 			}
 		}
 	}

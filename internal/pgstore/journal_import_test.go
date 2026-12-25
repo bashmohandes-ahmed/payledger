@@ -19,6 +19,8 @@ type fakeTarget struct {
 	accounts map[string]string
 	keys     map[string]string // idempotency key -> tx id
 	balances map[string]int64
+	holds    map[string]*ledger.Hold
+	holdKeys map[string]string // reserve key -> hold id
 }
 
 func newFakeTarget() *fakeTarget {
@@ -26,6 +28,8 @@ func newFakeTarget() *fakeTarget {
 		accounts: map[string]string{},
 		keys:     map[string]string{},
 		balances: map[string]int64{},
+		holds:    map[string]*ledger.Hold{},
+		holdKeys: map[string]string{},
 	}
 }
 
@@ -49,6 +53,53 @@ func (f *fakeTarget) PostImported(_ context.Context, id, key, _ string, entries 
 		f.balances[e.Account] += e.Amount
 	}
 	return id, false, nil
+}
+
+func (f *fakeTarget) ReserveHoldImported(_ context.Context, h ledger.Hold) (bool, error) {
+	if _, ok := f.holdKeys[h.IdempotencyKey]; ok {
+		return true, nil
+	}
+	hold := h
+	f.holds[h.ID] = &hold
+	f.holdKeys[h.IdempotencyKey] = h.ID
+	return false, nil
+}
+
+func (f *fakeTarget) CaptureHoldImported(_ context.Context, holdID, captureKey, txID string, amount int64, at time.Time) (bool, error) {
+	h, ok := f.holds[holdID]
+	if !ok {
+		return false, ledger.ErrUnknownHold
+	}
+	if h.State == ledger.HoldCaptured {
+		return true, nil
+	}
+	if h.State != ledger.HoldActive {
+		return false, ledger.ErrHoldNotActive
+	}
+	h.State = ledger.HoldCaptured
+	h.CapturedAmount = amount
+	h.CaptureKey = captureKey
+	h.CaptureTxID = txID
+	h.SettledAt = &at
+	f.balances[h.AccountID] -= amount
+	f.balances[h.DestinationID] += amount
+	return false, nil
+}
+
+func (f *fakeTarget) SettleHoldImported(_ context.Context, holdID string, state ledger.HoldState, at time.Time) (bool, error) {
+	h, ok := f.holds[holdID]
+	if !ok {
+		return false, ledger.ErrUnknownHold
+	}
+	if h.State == state {
+		return true, nil
+	}
+	if h.State != ledger.HoldActive {
+		return false, ledger.ErrHoldNotActive
+	}
+	h.State = state
+	h.SettledAt = &at
+	return false, nil
 }
 
 // writeJournal builds a real Day 2 journal through the ledger, exactly
@@ -223,5 +274,84 @@ func TestPlanImportRejectsBadJournals(t *testing.T) {
 				t.Fatalf("err = %v, want %v", err, tc.want)
 			}
 		})
+	}
+}
+
+// A journal with holds imports holds too: reserve, partial capture
+// and release keep their IDs and outcomes, balances reflect the
+// capture, and re-import is a no-op.
+func TestImportJournalWithHolds(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "payledger.journal")
+	j, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := ledger.NewWithJournal(j)
+	for _, id := range []string{"external", "alice", "bob"} {
+		if err := l.OpenAccount(id, "EUR"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, err := l.Post("fund-1", "EUR", []ledger.Entry{
+		{Account: "external", Amount: -10000}, {Account: "alice", Amount: 10000},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h1, _, err := l.ReserveHold(ledger.ReserveHoldRequest{
+		IdempotencyKey: "auth-1", AccountID: "alice", DestinationID: "bob", Amount: 4000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := l.CaptureHold(h1.ID, "cap-1", 1500); err != nil {
+		t.Fatal(err)
+	}
+	h2, _, err := l.ReserveHold(ledger.ReserveHoldRequest{
+		IdempotencyKey: "auth-2", AccountID: "alice", DestinationID: "bob", Amount: 2000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := l.ReleaseHold(h2.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	target := newFakeTarget()
+	rep, err := ImportJournal(context.Background(), openJournal(t, path), target, ImportOptions{})
+	if err != nil {
+		t.Fatalf("import: %v", err)
+	}
+	if rep.HoldsPlanned != 2 || rep.HoldsAdded != 2 || rep.HoldsDup != 0 || rep.HoldSettlements != 2 {
+		t.Fatalf("hold import report = %+v", rep)
+	}
+	if target.balances["alice"] != 8500 || target.balances["bob"] != 1500 {
+		t.Fatalf("balances after hold import = %v", target.balances)
+	}
+	if got := target.holds[h1.ID]; got == nil || got.State != ledger.HoldCaptured ||
+		got.CapturedAmount != 1500 || got.CaptureTxID != "tx_000002" {
+		t.Fatalf("imported captured hold = %+v", got)
+	}
+	if got := target.holds[h2.ID]; got == nil || got.State != ledger.HoldReleased {
+		t.Fatalf("imported released hold = %+v", got)
+	}
+
+	rep, err = ImportJournal(context.Background(), openJournal(t, path), target, ImportOptions{})
+	if err != nil {
+		t.Fatalf("re-import: %v", err)
+	}
+	if rep.HoldsAdded != 0 || rep.HoldsDup != 2 {
+		t.Fatalf("re-import report = %+v", rep)
+	}
+	if target.balances["bob"] != 1500 {
+		t.Fatalf("re-import moved money: %v", target.balances)
+	}
+
+	// Dry run counts holds without a target.
+	rep, err = ImportJournal(context.Background(), openJournal(t, path), nil, ImportOptions{DryRun: true})
+	if err != nil || rep.HoldsPlanned != 2 || rep.HoldSettlements != 2 {
+		t.Fatalf("dry run = %+v, %v", rep, err)
 	}
 }

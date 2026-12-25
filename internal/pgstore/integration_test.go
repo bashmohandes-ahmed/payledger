@@ -55,7 +55,7 @@ func TestIntegrationPostgresStore(t *testing.T) {
 	// Disposable database only: start from a clean schema, and prove
 	// down-then-up migrations work by rolling back and re-applying.
 	for _, stmt := range []string{
-		`DROP TABLE IF EXISTS entries, account_balances, outbox_events, transactions, accounts, schema_migrations CASCADE`,
+		`DROP TABLE IF EXISTS entries, account_balances, outbox_events, holds, transactions, accounts, schema_migrations CASCADE`,
 		`DROP FUNCTION IF EXISTS payledger_check_transaction_balanced() CASCADE`,
 	} {
 		if _, err := db.ExecContext(ctx, stmt); err != nil {
@@ -66,8 +66,8 @@ func TestIntegrationPostgresStore(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Migrate: %v", err)
 	}
-	if len(applied) != 3 {
-		t.Fatalf("Migrate applied %v, want [1 2 3]", applied)
+	if len(applied) != 4 {
+		t.Fatalf("Migrate applied %v, want [1 2 3 4]", applied)
 	}
 	if again, err := s.Migrate(ctx); err != nil || len(again) != 0 {
 		t.Fatalf("second Migrate = %v, %v; want no-op", again, err)
@@ -186,9 +186,81 @@ func TestIntegrationPostgresStore(t *testing.T) {
 		t.Fatalf("OutboxStats after settle = %+v, %v", stats, err)
 	}
 
+	// Holds (Day 5): bob has 2000 posted. Reserve 1500 to alice,
+	// available drops; over-reserve refused; partial capture moves
+	// 1000 and frees the rest; release and expiry settle cleanly.
+	hold, dup, err := s.ReserveHold(ctx, ledger.ReserveHoldRequest{
+		IdempotencyKey: "auth-1", AccountID: "bob", DestinationID: "alice", Amount: 1500,
+	})
+	if err != nil || dup {
+		t.Fatalf("ReserveHold: %+v dup=%v err=%v", hold, dup, err)
+	}
+	if again, dup, err := s.ReserveHold(ctx, ledger.ReserveHoldRequest{
+		IdempotencyKey: "auth-1", AccountID: "bob", DestinationID: "alice", Amount: 1500,
+	}); err != nil || !dup || again.ID != hold.ID {
+		t.Fatalf("reserve retry: %+v dup=%v err=%v", again, dup, err)
+	}
+	if b, err := s.AccountBalances(ctx, "bob"); err != nil || b.Posted != 2000 || b.Held != 1500 || b.Available != 500 {
+		t.Fatalf("bob balances with hold = %+v, %v", b, err)
+	}
+	if _, _, err := s.ReserveHold(ctx, ledger.ReserveHoldRequest{
+		IdempotencyKey: "auth-2", AccountID: "bob", DestinationID: "alice", Amount: 501,
+	}); !errors.Is(err, ledger.ErrInsufficientAvailable) {
+		t.Fatalf("over-reserve err = %v", err)
+	}
+	if _, _, err := s.Post(ctx, "spend-held", "EUR", []ledger.Entry{
+		{Account: "bob", Amount: -1000}, {Account: "alice", Amount: 1000},
+	}); !errors.Is(err, ledger.ErrInsufficientAvailable) {
+		t.Fatalf("posting into held funds err = %v", err)
+	}
+	captured, captureTx, dup, err := s.CaptureHold(ctx, hold.ID, "cap-1", 1000)
+	if err != nil || dup || captured.CapturedAmount != 1000 || captured.CaptureTxID != captureTx {
+		t.Fatalf("CaptureHold: %+v tx=%s dup=%v err=%v", captured, captureTx, dup, err)
+	}
+	if _, tx, dup, err := s.CaptureHold(ctx, hold.ID, "cap-1", 1000); err != nil || !dup || tx != captureTx {
+		t.Fatalf("capture retry: tx=%s dup=%v err=%v", tx, dup, err)
+	}
+	if _, _, _, err := s.CaptureHold(ctx, hold.ID, "cap-other", 500); !errors.Is(err, ledger.ErrHoldNotActive) {
+		t.Fatalf("second capture err = %v", err)
+	}
+	if b, _ := s.AccountBalances(ctx, "bob"); b.Posted != 1000 || b.Held != 0 || b.Available != 1000 {
+		t.Fatalf("bob after partial capture = %+v", b)
+	}
+	rel, _, err := s.ReserveHold(ctx, ledger.ReserveHoldRequest{
+		IdempotencyKey: "auth-3", AccountID: "bob", DestinationID: "alice", Amount: 400,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, dup, err := s.ReleaseHold(ctx, rel.ID); err != nil || dup {
+		t.Fatalf("ReleaseHold dup=%v err=%v", dup, err)
+	}
+	if _, dup, err := s.ReleaseHold(ctx, rel.ID); err != nil || !dup {
+		t.Fatalf("re-release dup=%v err=%v", dup, err)
+	}
+	expiring, _, err := s.ReserveHold(ctx, ledger.ReserveHoldRequest{
+		IdempotencyKey: "auth-4", AccountID: "bob", DestinationID: "alice", Amount: 100,
+		ExpiresAt: func() *time.Time { v := time.Now().UTC().Add(time.Hour); return &v }(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.ExpireHolds(ctx, time.Now().UTC().Add(2*time.Hour)); err != nil || n != 1 {
+		t.Fatalf("ExpireHolds = %d, %v; want 1", n, err)
+	}
+	if got, err := s.GetHold(ctx, expiring.ID); err != nil || got.State != ledger.HoldExpired {
+		t.Fatalf("expired hold = %+v, %v", got, err)
+	}
+	// Hold events joined the outbox: reserved x3, captured, released,
+	// expired, plus the capture's transaction_posted.
+	stats, err = s.OutboxStats(ctx, time.Now().UTC())
+	if err != nil || stats.Pending != 2+7 {
+		t.Fatalf("OutboxStats after holds = %+v, %v; want 9 pending (2 left + 7 hold/capture)", stats, err)
+	}
+
 	// Roll everything back and re-apply: down migrations must work.
 	rolled, err := s.MigrateDown(ctx, 0)
-	if err != nil || len(rolled) != 3 {
+	if err != nil || len(rolled) != 4 {
 		t.Fatalf("MigrateDown = %v, %v", rolled, err)
 	}
 	if _, err := s.Migrate(ctx); err != nil {

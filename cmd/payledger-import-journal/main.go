@@ -72,7 +72,9 @@ func printReport(rep pgstore.ImportReport) {
 		mode = "dry run (nothing written)"
 	}
 	fmt.Printf("%s: %d records, %d accounts planned (%d created, %d existing), "+
-		"%d transactions seen (%d added, %d duplicates)\n",
+		"%d transactions seen (%d added, %d duplicates), "+
+		"%d holds planned (%d added, %d duplicates, %d settlements)\n",
 		mode, rep.Records, rep.AccountsPlanned, rep.AccountsCreated, rep.AccountsExisting,
-		rep.TransactionsSeen, rep.TransactionsAdded, rep.TransactionsDup)
+		rep.TransactionsSeen, rep.TransactionsAdded, rep.TransactionsDup,
+		rep.HoldsPlanned, rep.HoldsAdded, rep.HoldsDup, rep.HoldSettlements)
 }
