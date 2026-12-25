@@ -2,13 +2,11 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
-	"strings"
 	"syscall"
 	"time"
 
@@ -26,6 +24,11 @@ type ledgerService interface {
 	OpenAccount(ctx context.Context, id, currency string) error
 	Post(ctx context.Context, key, currency string, entries []ledger.Entry) (txID string, duplicate bool, err error)
 	Balance(ctx context.Context, account string) (int64, error)
+	Balances(ctx context.Context, account string) (ledger.AccountBalances, error)
+	ReserveHold(ctx context.Context, req ledger.ReserveHoldRequest) (ledger.Hold, bool, error)
+	CaptureHold(ctx context.Context, holdID, captureKey string, amount int64) (ledger.Hold, string, bool, error)
+	ReleaseHold(ctx context.Context, holdID string) (ledger.Hold, bool, error)
+	GetHold(ctx context.Context, holdID string) (ledger.Hold, error)
 }
 
 // journalService adapts *ledger.Ledger; the context is unused because
@@ -41,6 +44,21 @@ func (j journalService) Post(_ context.Context, key, currency string, entries []
 func (j journalService) Balance(_ context.Context, account string) (int64, error) {
 	return j.l.Balance(account)
 }
+func (j journalService) Balances(_ context.Context, account string) (ledger.AccountBalances, error) {
+	return j.l.Balances(account)
+}
+func (j journalService) ReserveHold(_ context.Context, req ledger.ReserveHoldRequest) (ledger.Hold, bool, error) {
+	return j.l.ReserveHold(req)
+}
+func (j journalService) CaptureHold(_ context.Context, holdID, captureKey string, amount int64) (ledger.Hold, string, bool, error) {
+	return j.l.CaptureHold(holdID, captureKey, amount)
+}
+func (j journalService) ReleaseHold(_ context.Context, holdID string) (ledger.Hold, bool, error) {
+	return j.l.ReleaseHold(holdID)
+}
+func (j journalService) GetHold(_ context.Context, holdID string) (ledger.Hold, error) {
+	return j.l.GetHold(holdID)
+}
 
 // pgService adapts *pgstore.Store, passing the request context
 // through so a disconnected client cancels its database work.
@@ -55,6 +73,21 @@ func (p pgService) Post(ctx context.Context, key, currency string, entries []led
 func (p pgService) Balance(ctx context.Context, account string) (int64, error) {
 	return p.s.Balance(ctx, account)
 }
+func (p pgService) Balances(ctx context.Context, account string) (ledger.AccountBalances, error) {
+	return p.s.AccountBalances(ctx, account)
+}
+func (p pgService) ReserveHold(ctx context.Context, req ledger.ReserveHoldRequest) (ledger.Hold, bool, error) {
+	return p.s.ReserveHold(ctx, req)
+}
+func (p pgService) CaptureHold(ctx context.Context, holdID, captureKey string, amount int64) (ledger.Hold, string, bool, error) {
+	return p.s.CaptureHold(ctx, holdID, captureKey, amount)
+}
+func (p pgService) ReleaseHold(ctx context.Context, holdID string) (ledger.Hold, bool, error) {
+	return p.s.ReleaseHold(ctx, holdID)
+}
+func (p pgService) GetHold(ctx context.Context, holdID string) (ledger.Hold, error) {
+	return p.s.GetHold(ctx, holdID)
+}
 
 func main() {
 	l, closeStore, err := openService(os.Getenv)
@@ -63,57 +96,7 @@ func main() {
 	}
 	defer closeStore()
 
-	mux := http.NewServeMux()
-
-	mux.HandleFunc("POST /v1/accounts", func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			ID       string `json:"id"`
-			Currency string `json:"currency"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.ID == "" || req.Currency == "" {
-			http.Error(w, `{"error":"id and currency required"}`, 422)
-			return
-		}
-		if err := l.OpenAccount(r.Context(), req.ID, req.Currency); err != nil {
-			status := 422
-			if errors.Is(err, ledger.ErrAccountExists) {
-				status = 409
-			}
-			http.Error(w, `{"error":"`+err.Error()+`"}`, status)
-			return
-		}
-		w.WriteHeader(201)
-		_ = json.NewEncoder(w).Encode(map[string]string{"id": req.ID, "currency": req.Currency})
-	})
-
-	mux.HandleFunc("POST /v1/transactions", func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			IdempotencyKey string         `json:"idempotency_key"`
-			Currency       string         `json:"currency"`
-			Entries        []ledger.Entry `json:"entries"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.IdempotencyKey == "" {
-			http.Error(w, `{"error":"idempotency_key required"}`, 422)
-			return
-		}
-		id, dup, err := l.Post(r.Context(), req.IdempotencyKey, req.Currency, req.Entries)
-		if err != nil {
-			http.Error(w, `{"error":"`+err.Error()+`"}`, 422)
-			return
-		}
-		w.WriteHeader(201)
-		_ = json.NewEncoder(w).Encode(map[string]any{"id": id, "duplicate": dup})
-	})
-
-	mux.HandleFunc("GET /v1/accounts/{id}/balance", func(w http.ResponseWriter, r *http.Request) {
-		id := strings.TrimSpace(r.PathValue("id"))
-		b, err := l.Balance(r.Context(), id)
-		if err != nil {
-			http.Error(w, `{"error":"unknown account"}`, 404)
-			return
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"account": id, "balance_minor": b})
-	})
+	mux := newMux(l)
 
 	srv := &http.Server{Addr: ":8080", Handler: mux}
 
