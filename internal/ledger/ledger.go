@@ -10,6 +10,9 @@
 //   - Holds (Day 5, holds.go) reserve against available balance
 //     (posted minus active holds); capture posts a real balanced
 //     transaction, release/expiry frees the reservation.
+//   - Reversals (Day 6, reversals.go) refund a transaction as a new
+//     reversing transaction linked to the original; cumulative
+//     partial refunds never exceed what the original moved.
 package ledger
 
 import (
@@ -80,6 +83,15 @@ type Ledger struct {
 	holds     map[string]*Hold
 	holdByKey map[string]string // reserve idempotency key -> hold ID
 	holdSeq   int
+	// Reversals (Day 6): the link records, indexed by ID, by client
+	// idempotency key and by reversing transaction ID, plus the
+	// cumulative refunded total per original transaction — the cap
+	// partial refunds are checked against.
+	reversals          map[string]*Reversal
+	reversalByKey      map[string]string // client reversal key -> reversal ID
+	reversalByTx       map[string]string // reversing transaction ID -> reversal ID
+	refundedByOriginal map[string]int64  // original transaction ID -> refunded total
+	reversalSeq        int
 	// now is the clock hold expiry reads. A field (not a direct
 	// time.Now call) so tests can move time without sleeping.
 	now func() time.Time
@@ -92,12 +104,16 @@ type Ledger struct {
 // New returns an in-memory ledger with no persistence.
 func New() *Ledger {
 	return &Ledger{
-		accounts:  map[string]Account{},
-		balances:  map[string]int64{},
-		byKey:     map[string]string{},
-		holds:     map[string]*Hold{},
-		holdByKey: map[string]string{},
-		now:       func() time.Time { return time.Now().UTC() },
+		accounts:           map[string]Account{},
+		balances:           map[string]int64{},
+		byKey:              map[string]string{},
+		holds:              map[string]*Hold{},
+		holdByKey:          map[string]string{},
+		reversals:          map[string]*Reversal{},
+		reversalByKey:      map[string]string{},
+		reversalByTx:       map[string]string{},
+		refundedByOriginal: map[string]int64{},
+		now:                func() time.Time { return time.Now().UTC() },
 	}
 }
 
@@ -201,6 +217,9 @@ func (l *Ledger) applyRecovered(rec store.Record) error {
 	case store.RecordHoldReserved, store.RecordHoldCaptured,
 		store.RecordHoldReleased, store.RecordHoldExpired:
 		return l.applyRecoveredHold(rec)
+
+	case store.RecordTransactionReversed:
+		return l.applyRecoveredReversal(rec)
 
 	default:
 		return fmt.Errorf("unknown journal record type %q", rec.Type)

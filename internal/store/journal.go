@@ -43,6 +43,12 @@ const (
 	RecordHoldCaptured = "hold_captured"
 	RecordHoldReleased = "hold_released"
 	RecordHoldExpired  = "hold_expired"
+	// TransactionReversed (Day 6): one record carries the reversal
+	// link (reversal -> original), the reversing transaction and its
+	// balanced entries, so recovery restores the link, the money
+	// movement and the cumulative refunded total atomically — never
+	// a refund whose cap accounting was lost.
+	RecordTransactionReversed = "transaction_reversed"
 )
 
 var (
@@ -72,16 +78,25 @@ type Entry struct {
 // ExpiresAt (hold_reserved only) and, for hold_captured, TxID plus
 // the balanced Entries the capture posted — one record carries both
 // the state transition and the money movement, atomically.
+// transaction_reversed uses ReversalID, OriginalTxID, TxID (the
+// reversing transaction), IdempotencyKey (the client's reversal
+// key), Currency, Amount (the resolved refund amount), Reason,
+// FullRemaining (the client asked for "all that remains" rather
+// than naming an amount) and the reversing Entries.
 type Record struct {
 	Type           string     `json:"type"`
 	AccountID      string     `json:"account_id,omitempty"`
 	DestinationID  string     `json:"destination_id,omitempty"`
 	HoldID         string     `json:"hold_id,omitempty"`
+	ReversalID     string     `json:"reversal_id,omitempty"`
+	OriginalTxID   string     `json:"original_tx_id,omitempty"`
 	TxID           string     `json:"tx_id,omitempty"`
 	IdempotencyKey string     `json:"idempotency_key,omitempty"`
 	Currency       string     `json:"currency,omitempty"`
 	Amount         int64      `json:"amount_minor,omitempty"`
 	Entries        []Entry    `json:"entries,omitempty"`
+	Reason         string     `json:"reason,omitempty"`
+	FullRemaining  bool       `json:"full_remaining,omitempty"`
 	ExpiresAt      *time.Time `json:"expires_at,omitempty"`
 	Timestamp      time.Time  `json:"timestamp"`
 }
