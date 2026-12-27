@@ -186,3 +186,68 @@ was verified — no placeholder features, no invented numbers.
   database (`PAYLEDGER_TEST_DATABASE_URL`); it must run before
   real money trusts Postgres holds.
 - files: 68 in repo (13 new today), race-detector test suite green
+
+## Day 6 — 2026-12-27: refunds and reversals
+
+- `internal/ledger` (`reversals.go`): a refund posts a new balanced
+  reversing transaction linked to the original (`Reversal`: original
+  ID, reversing transaction ID, amount, reason, idempotency key) —
+  the original is never edited. Partial refunds accumulate against
+  a cumulative cap: the sum can never exceed what the original
+  moved (entries netted per account, positive nets summed), checked
+  under the ledger mutex so 50 concurrent refunds of 300 against
+  10000 land exactly 33. Amount 0 refunds everything that remains.
+  Partial refunds are defined only for simple two-account transfers
+  (a hold capture qualifies; split entries between the same two
+  accounts aggregate); a multi-account original (split payout,
+  payment plus fee) reverses in full only, mirroring every entry —
+  no invented proportional rounding. A reversal cannot itself be
+  reversed (undo a mistaken refund with a new payment); a capture
+  transaction refunds like any other, hold stays captured. Same key
+  + same parameters returns the original reversal; same key with
+  different parameters conflicts. The held-funds guard applies: a
+  refund cannot spend reserved funds. See
+  `docs/refunds-and-reversals.md`, ADR 0005.
+- Journal: one `transaction_reversed` record per refund carrying
+  link, resolved amount, reason, full-remaining flag and the
+  balanced reversing entries, so recovery restores link, money
+  movement and cumulative refunded total atomically — and re-checks
+  them: an over-refunding, reverse-of-reversal or
+  entries-not-the-mirror record fails recovery loudly.
+- Postgres: migration `0005_reversals` (link table, UNIQUE
+  idempotency key and reversing transaction, reason bound, and a
+  `BEFORE INSERT` trigger that locks the original row and refuses
+  over-refunds, reverse-of-reversal and currency mismatch even from
+  hand-written SQL) and `internal/pgstore/reversals.go` with the
+  same semantics: account rows locked in ID order, then the
+  original transaction row; cumulative total read under lock;
+  reversing transaction, entries, balances, link row and outbox
+  events (`transaction_posted` + `transaction_reversed` with
+  amount, reason and refund position) commit together. Journal
+  import now carries reversals across (IDs/timestamps preserved, no
+  events, sequence-validated in `PlanImport`).
+- API: `POST /v1/transactions/{id}/reversals`,
+  `GET /v1/transactions/{id}` (refund position + refunds against
+  it, or the reversal link for a reversing transaction) and
+  `GET /v1/reversals/{id}`, with 404/409/422 mapping (unknown,
+  key-reuse/reverse-of-reversal, over-refund/partial-of-a-split).
+- Tests: full mirroring, partial accumulation to the cap,
+  over-refund (single/cumulative/after-full), idempotent retry and
+  key conflicts, reverse-of-reversal, unknown transaction,
+  multi-entry full-only, aggregated-transfer partials,
+  net-per-account refundable amount, capture refund, held-funds
+  guard, validation, 50 concurrent refunds under the race detector,
+  journal recovery + journal-failure atomicity + corrupt-record
+  rejection, record round-trip, outbox payload, reversal SQL
+  clauses, migration shape, reversal journal import, HTTP flow end
+  to end. Full suite green under `go vet` and
+  `go test ./... -race`.
+- Honest limit: no Postgres server was available in this
+  environment, so no live-Postgres result is claimed. The gated
+  integration test now covers partial/full-remaining refunds of a
+  capture, retry/conflict/over-refund/reverse-of-reversal refusal,
+  refund-position reads, refund outbox counts and reversal journal
+  import against a disposable database
+  (`PAYLEDGER_TEST_DATABASE_URL`); it must run before real money
+  trusts Postgres refunds.
+- files: 81 in repo (13 new today), race-detector test suite green

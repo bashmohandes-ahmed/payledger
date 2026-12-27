@@ -47,6 +47,7 @@ it is for disposable environments, not live ledgers.
 | `0002_balances_and_balance_guard` | maintained `account_balances` (backfilled from entries) + deferred trigger enforcing zero-sum per transaction at commit |
 | `0003_outbox` | `outbox_events` transactional outbox (Day 4): events enqueued in the posting transaction, relay-claimed under lease — see [docs/outbox.md](outbox.md) |
 | `0004_holds` | `holds` authorisations (Day 5): reserve/capture/release/expire, available = posted − active holds — see [docs/holds.md](holds.md) |
+| `0005_reversals` | `reversals` refund links (Day 6): reversing transaction → original, cumulative cap trigger, UNIQUE idempotency key — see [docs/refunds-and-reversals.md](refunds-and-reversals.md) |
 
 ## 3. Import an existing journal
 
@@ -87,10 +88,12 @@ PAYLEDGER_TEST_DATABASE_URL='postgres://localhost/payledger_test?sslmode=disable
 
 It covers migrate up/down/up, account opening, posting, idempotent
 retry, maintained-vs-recomputed balance verification, journal
-import, and the outbox (enqueue, claim leasing, settle, dead-letter
-requeue). It has not been run against a live server yet (none was
-available where Day 3 was built); Day 18's Compose stack will wire
-it into a one-command check.
+import, the outbox (enqueue, claim leasing, settle, dead-letter
+requeue), holds, and reversals (partial/full-remaining refunds,
+retry/conflict/over-refund refusal, refund-position reads, reversal
+journal import). It has not been run against a live server yet
+(none was available where Days 3–6 were built); Day 18's Compose
+stack will wire it into a one-command check.
 
 ## Operational notes
 

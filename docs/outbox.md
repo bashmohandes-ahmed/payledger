@@ -22,11 +22,16 @@ Design rationale: [ADR 0003](adr/0003-transactional-outbox.md).
 | `hold_captured` | hold | capture settles a hold; payload links the capture transaction |
 | `hold_released` | hold | `ReleaseHold` frees a reservation |
 | `hold_expired` | hold | a due hold is materialised expired (on touch or sweep) |
+| `transaction_reversed` | reversal | a refund is issued against an original (Day 6); payload links original + reversing transaction, amount, reason and the refund position after this refund. The reversing transaction also emits `transaction_posted` |
 
 Not emitted: idempotent retries (the original event already exists),
-failed postings/reservations (nothing committed), and journal import
-(`PostImported`/`EnsureAccount`/hold import — history acknowledged in
-the journal era is not re-announced). `hold_expired` can lag the
+failed postings/reservations/refunds (nothing committed), and journal
+import (`PostImported`/`EnsureAccount`/hold and reversal import —
+history acknowledged in the journal era is not re-announced). The
+refund `reason` is included in the `transaction_reversed` payload
+because it is the audit text consumers reconcile against; the
+idempotency key never is, and clients must not put secrets in the
+reason. `hold_expired` can lag the
 expiry instant until the account is touched or `ExpireHolds` sweeps;
 the payload's `expires_at` is the effective time.
 
@@ -119,5 +124,5 @@ PAYLEDGER_TEST_DATABASE_URL=postgres://…/payledger_test \
 ```
 
 It has not been run against a live server yet (none was available
-where Days 3–4 were built); Day 18's Compose stack will wire it into
+where Days 3–6 were built); Day 18's Compose stack will wire it into
 a one-command check.

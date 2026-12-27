@@ -11,15 +11,23 @@ Money movement is unforgiving: balances must never drift, retries must never dou
 - **Durable by default** — every mutation is write-ahead logged to an append-only journal file (CRC-checked, fsynced before acknowledgement) and replayed on startup, so balances and idempotency survive restarts and crashes.
 - **Multi-currency** — accounts are currency-scoped; cross-currency entries are rejected (FX is a separate, explicit step).
 - **Concurrency-safe** — a single mutex-guarded journal with race-detector-clean tests.
-- **Transactional outbox** (Postgres mode) — `account_opened` /
-  `transaction_posted` events written in the same transaction as the
-  ledger change, delivered at-least-once by a lease-claiming relay
-  with backoff and dead-letter handling.
+- **Transactional outbox** (Postgres mode) — `account_opened`,
+  `transaction_posted`, `hold_*` and `transaction_reversed` events
+  written in the same transaction as the ledger change, delivered
+  at-least-once by a lease-claiming relay with backoff and
+  dead-letter handling.
 - **Holds / authorisations** — two-phase payments: reserve against
   available balance (posted − active holds), then capture all or
   part (capture posts a real balanced transaction, remainder
   released) or release; optional expiry. Same semantics in journal
   and Postgres modes — see [docs/holds.md](docs/holds.md).
+- **Refunds and reversals** — a refund is a new balanced reversing
+  transaction linked to the original, never an edit. Partial
+  refunds accumulate against a cumulative cap (never past what the
+  original moved, even under concurrent refunds); multi-account
+  originals reverse in full by exact mirroring; a reversal cannot
+  itself be reversed. Same semantics in journal and Postgres modes
+  — see [docs/refunds-and-reversals.md](docs/refunds-and-reversals.md).
 
 ## Why Go
 
@@ -48,6 +56,10 @@ curl -XPOST localhost:8080/v1/holds -d '{
 curl localhost:8080/v1/accounts/bob/balance   # posted/held/available
 curl -XPOST localhost:8080/v1/holds/<hold-id>/capture -d '{
   "idempotency_key":"cap-1","amount_minor":400}'
+# refund part of a payment (omit amount_minor to refund the rest)
+curl -XPOST localhost:8080/v1/transactions/<tx-id>/reversals -d '{
+  "idempotency_key":"refund-1","amount_minor":1000,"reason":"item returned"}'
+curl localhost:8080/v1/transactions/<tx-id>   # refunded / remaining
 ```
 
 ## Persistence
@@ -111,7 +123,7 @@ Full 30-day plan in [docs/ROADMAP.md](docs/ROADMAP.md); daily progress in
 - Day 3: Postgres store — schema, migrations, transactional posting, journal import ✅
 - Day 4: transactional outbox + relay (leases, backoff, dead-letter) ✅
 - Day 5: holds/authorisations — reserve/capture/release, available vs posted ✅
-- Refunds as reversing entries
+- Day 6: refunds and reversals — reversing entries linked to the original, cumulative cap ✅
 - Webhooks with signed payloads + retry/backoff
 - FX conversion service, fees, limits & fraud checks
 - Load tests with published numbers, OpenAPI spec, Docker/Kubernetes

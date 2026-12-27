@@ -21,8 +21,11 @@ features, correctness before scale.
       or release), available vs. posted balance.
       (Partial capture releases the remainder; lazy expiry + sweep;
       both stores, hold outbox events in Postgres mode — see ADR 0004.)
-- [ ] Day 6 — Refunds and reversals as first-class reversing entries linked
+- [x] Day 6 — Refunds and reversals as first-class reversing entries linked
       to the original transaction.
+      (Cumulative partial refunds capped at what the original moved;
+      multi-account originals reverse in full only; both stores,
+      transaction_reversed outbox event in Postgres mode — see ADR 0005.)
 - [ ] Day 7 — API hardening: API keys, request IDs, structured errors,
       rate limiting.
 - [ ] Day 8 — Webhooks: signed payloads (HMAC), retry with backoff,
