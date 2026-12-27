@@ -16,20 +16,24 @@ import (
 // semantics as the Postgres store, so import behaviour (including
 // re-import) is testable without a database.
 type fakeTarget struct {
-	accounts map[string]string
-	keys     map[string]string // idempotency key -> tx id
-	balances map[string]int64
-	holds    map[string]*ledger.Hold
-	holdKeys map[string]string // reserve key -> hold id
+	accounts     map[string]string
+	keys         map[string]string // idempotency key -> tx id
+	balances     map[string]int64
+	holds        map[string]*ledger.Hold
+	holdKeys     map[string]string // reserve key -> hold id
+	reversals    map[string]*ledger.Reversal
+	reversalKeys map[string]string // reversal key -> reversal id
 }
 
 func newFakeTarget() *fakeTarget {
 	return &fakeTarget{
-		accounts: map[string]string{},
-		keys:     map[string]string{},
-		balances: map[string]int64{},
-		holds:    map[string]*ledger.Hold{},
-		holdKeys: map[string]string{},
+		accounts:     map[string]string{},
+		keys:         map[string]string{},
+		balances:     map[string]int64{},
+		holds:        map[string]*ledger.Hold{},
+		holdKeys:     map[string]string{},
+		reversals:    map[string]*ledger.Reversal{},
+		reversalKeys: map[string]string{},
 	}
 }
 
@@ -354,4 +358,17 @@ func TestImportJournalWithHolds(t *testing.T) {
 	if err != nil || rep.HoldsPlanned != 2 || rep.HoldSettlements != 2 {
 		t.Fatalf("dry run = %+v, %v", rep, err)
 	}
+}
+
+func (f *fakeTarget) ReverseTransactionImported(_ context.Context, r ledger.Reversal) (bool, error) {
+	if _, ok := f.reversalKeys[r.IdempotencyKey]; ok {
+		return true, nil
+	}
+	reversal := r
+	f.reversals[r.ID] = &reversal
+	f.reversalKeys[r.IdempotencyKey] = r.ID
+	for _, e := range r.Entries {
+		f.balances[e.Account] += e.Amount
+	}
+	return false, nil
 }

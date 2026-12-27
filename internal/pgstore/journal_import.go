@@ -21,6 +21,9 @@ type ImportTarget interface {
 	ReserveHoldImported(ctx context.Context, h ledger.Hold) (duplicate bool, err error)
 	CaptureHoldImported(ctx context.Context, holdID, captureKey, txID string, amount int64, at time.Time) (duplicate bool, err error)
 	SettleHoldImported(ctx context.Context, holdID string, state ledger.HoldState, at time.Time) (duplicate bool, err error)
+	// Reversal import (Day 6): preserve reversal and reversing
+	// transaction IDs and timestamps; emit no outbox events.
+	ReverseTransactionImported(ctx context.Context, r ledger.Reversal) (duplicate bool, err error)
 }
 
 // Compile-time proof the real store can be an import target.
@@ -39,6 +42,9 @@ type ImportReport struct {
 	HoldsAdded        int  // actually inserted
 	HoldsDup          int  // already present by reserve key
 	HoldSettlements   int  // capture/release/expire records seen
+	ReversalsPlanned  int  // transaction_reversed records in the journal
+	ReversalsAdded    int  // actually inserted
+	ReversalsDup      int  // already present by reversal idempotency key
 	TruncatedTail     bool // journal ended in a torn/corrupt record
 	DryRun            bool
 }
@@ -70,6 +76,19 @@ func PlanImport(records []store.Record) (ImportReport, error) {
 	holds := map[string]*plannedHold{}
 	holdKeys := map[string]bool{}
 	captureKeys := map[string]bool{}
+	// Transactions as the journal builds them, for reversal
+	// validation: a reversal must name an earlier transaction, must
+	// not reverse a reversal, and its entries must be exactly the
+	// reversing entries the rules produce at that point.
+	type plannedTx struct {
+		currency   string
+		entries    []ledger.Entry
+		isReversal bool
+	}
+	transactions := map[string]*plannedTx{}
+	refunded := map[string]int64{} // original tx id -> cumulative refunded
+	reversalIDs := map[string]bool{}
+	reversalKeys := map[string]bool{}
 	for i, rec := range records {
 		rep.Records++
 		switch rec.Type {
@@ -97,6 +116,10 @@ func PlanImport(records []store.Record) (ImportReport, error) {
 					i+1, rec.IdempotencyKey)
 			}
 			keys[rec.IdempotencyKey] = true
+			if transactions[rec.TxID] != nil {
+				return rep, fmt.Errorf("journal record %d: duplicate transaction id %q in journal", i+1, rec.TxID)
+			}
+			transactions[rec.TxID] = &plannedTx{currency: rec.Currency, entries: entries}
 			for _, e := range entries {
 				balances[e.Account] += e.Amount
 			}
@@ -175,6 +198,19 @@ func PlanImport(records []store.Record) (ImportReport, error) {
 				return rep, fmt.Errorf("journal record %d: hold_captured entries do not match hold %s", i+1, rec.HoldID)
 			}
 			captureKeys[rec.IdempotencyKey] = true
+			if transactions[rec.TxID] != nil {
+				return rep, fmt.Errorf("journal record %d: duplicate transaction id %q in journal", i+1, rec.TxID)
+			}
+			// A capture transaction is an ordinary transaction: it
+			// can be refunded like any other (the hold stays
+			// captured; the reversal is separate money movement).
+			transactions[rec.TxID] = &plannedTx{
+				currency: h.currency,
+				entries: []ledger.Entry{
+					{Account: h.account, Amount: -rec.Amount},
+					{Account: h.destination, Amount: rec.Amount},
+				},
+			}
 			balances[h.account] -= rec.Amount
 			balances[h.destination] += rec.Amount
 			h.state = ledger.HoldCaptured
@@ -194,6 +230,66 @@ func PlanImport(records []store.Record) (ImportReport, error) {
 				h.state = ledger.HoldExpired
 			}
 			rep.HoldSettlements++
+
+		case store.RecordTransactionReversed:
+			if rec.ReversalID == "" || rec.IdempotencyKey == "" {
+				return rep, fmt.Errorf("journal record %d: transaction_reversed missing reversal id or key", i+1)
+			}
+			if reversalIDs[rec.ReversalID] || reversalKeys[rec.IdempotencyKey] {
+				return rep, fmt.Errorf("journal record %d: duplicate reversal or reversal key %q in journal", i+1, rec.IdempotencyKey)
+			}
+			if keys[ledger.ReversalTxKey(rec.IdempotencyKey)] {
+				return rep, fmt.Errorf("journal record %d: %w: key namespace collision", i+1, ledger.ErrReversalKeyReused)
+			}
+			original := transactions[rec.OriginalTxID]
+			if original == nil {
+				return rep, fmt.Errorf("journal record %d: %w: %s (not posted earlier in journal)", i+1, ledger.ErrUnknownTransaction, rec.OriginalTxID)
+			}
+			if original.isReversal {
+				return rep, fmt.Errorf("journal record %d: %w: %s", i+1, ledger.ErrCannotReverseReversal, rec.OriginalTxID)
+			}
+			if rec.Currency != original.currency {
+				return rep, fmt.Errorf("journal record %d: %w: reversal %s is %s, original is %s",
+					i+1, ledger.ErrCurrencyMismatch, rec.ReversalID, rec.Currency, original.currency)
+			}
+			if err := ledger.ValidateReversalRequest(ledger.ReverseTransactionRequest{
+				IdempotencyKey: rec.IdempotencyKey, OriginalTransactionID: rec.OriginalTxID,
+				Amount: rec.Amount, Reason: rec.Reason,
+			}); err != nil {
+				return rep, fmt.Errorf("journal record %d: %w", i+1, err)
+			}
+			if rec.Amount <= 0 {
+				return rep, fmt.Errorf("journal record %d: %w", i+1, ledger.ErrInvalidReversalAmount)
+			}
+			expected, originalAmount, err := ledger.ReversalEntriesFor(
+				original.entries, rec.Amount, refunded[rec.OriginalTxID])
+			if err != nil {
+				return rep, fmt.Errorf("journal record %d: %w", i+1, err)
+			}
+			if rec.FullRemaining && rec.Amount != originalAmount-refunded[rec.OriginalTxID] {
+				return rep, fmt.Errorf("journal record %d: reversal %s claims full remaining but refunds %d of %d remaining",
+					i+1, rec.ReversalID, rec.Amount, originalAmount-refunded[rec.OriginalTxID])
+			}
+			if len(rec.Entries) != len(expected) {
+				return rep, fmt.Errorf("journal record %d: reversal %s entries do not match the reversing entries", i+1, rec.ReversalID)
+			}
+			for j, e := range expected {
+				if rec.Entries[j].Account != e.Account || rec.Entries[j].Amount != e.Amount {
+					return rep, fmt.Errorf("journal record %d: reversal %s entries do not match the reversing entries", i+1, rec.ReversalID)
+				}
+			}
+			if transactions[rec.TxID] != nil {
+				return rep, fmt.Errorf("journal record %d: duplicate transaction id %q in journal", i+1, rec.TxID)
+			}
+			reversalIDs[rec.ReversalID] = true
+			reversalKeys[rec.IdempotencyKey] = true
+			keys[ledger.ReversalTxKey(rec.IdempotencyKey)] = true
+			transactions[rec.TxID] = &plannedTx{currency: rec.Currency, entries: expected, isReversal: true}
+			refunded[rec.OriginalTxID] += rec.Amount
+			for _, e := range expected {
+				balances[e.Account] += e.Amount
+			}
+			rep.ReversalsPlanned++
 
 		default:
 			return rep, fmt.Errorf("journal record %d: unknown record type %q", i+1, rec.Type)
@@ -288,6 +384,31 @@ func ImportJournal(ctx context.Context, journal *store.Journal, target ImportTar
 			}
 			if _, err := target.SettleHoldImported(ctx, rec.HoldID, state, rec.Timestamp); err != nil {
 				return rep, fmt.Errorf("import settlement of hold %s: %w", rec.HoldID, err)
+			}
+		case store.RecordTransactionReversed:
+			entries := make([]ledger.Entry, len(rec.Entries))
+			for j, e := range rec.Entries {
+				entries[j] = ledger.Entry{Account: e.Account, Amount: e.Amount}
+			}
+			duplicate, err := target.ReverseTransactionImported(ctx, ledger.Reversal{
+				ID:                    rec.ReversalID,
+				OriginalTransactionID: rec.OriginalTxID,
+				TransactionID:         rec.TxID,
+				Amount:                rec.Amount,
+				Currency:              rec.Currency,
+				Reason:                rec.Reason,
+				IdempotencyKey:        rec.IdempotencyKey,
+				FullRemaining:         rec.FullRemaining,
+				Entries:               entries,
+				CreatedAt:             rec.Timestamp,
+			})
+			if err != nil {
+				return rep, fmt.Errorf("import reversal %s: %w", rec.ReversalID, err)
+			}
+			if duplicate {
+				rep.ReversalsDup++
+			} else {
+				rep.ReversalsAdded++
 			}
 		}
 	}
