@@ -34,6 +34,11 @@ const (
 	EventHoldCaptured EventType = "hold_captured"
 	EventHoldReleased EventType = "hold_released"
 	EventHoldExpired  EventType = "hold_expired"
+	// TransactionReversed (Day 6): a refund was issued against an
+	// original transaction. The reversing transaction also emits
+	// transaction_posted for the money movement; this event carries
+	// the link, amount and cumulative refund position.
+	EventTransactionReversed EventType = "transaction_reversed"
 )
 
 // Aggregate types: what the event is about. A transaction_posted
@@ -43,6 +48,7 @@ const (
 	AggregateAccount     = "account"
 	AggregateTransaction = "transaction"
 	AggregateHold        = "hold"
+	AggregateReversal    = "reversal"
 )
 
 // PayloadVersion is stamped into every payload so consumers can
@@ -259,4 +265,53 @@ func newHoldEvent(typ EventType, h ledger.Hold, at time.Time) (Event, error) {
 		return Event{}, fmt.Errorf("marshal %s payload: %w", typ, err)
 	}
 	return newEvent(typ, AggregateHold, h.ID, string(typ)+":"+h.ID, payload, at)
+}
+
+// TransactionReversedPayload is the transaction_reversed payload
+// (version 1): the reversal link and the original's refund position
+// after this refund, so a consumer can tell a partial refund from
+// the one that completed it without a follow-up read. Entries are
+// the reversing transaction's balanced set. The client idempotency
+// key is not broadcast (same rule as postings); the reason is,
+// because it is the audit text consumers reconcile against —
+// clients must not put secrets in it.
+type TransactionReversedPayload struct {
+	Version               int            `json:"version"`
+	ReversalID            string         `json:"reversal_id"`
+	OriginalTransactionID string         `json:"original_transaction_id"`
+	TransactionID         string         `json:"transaction_id"`
+	Amount                int64          `json:"amount_minor"`
+	Currency              string         `json:"currency"`
+	Reason                string         `json:"reason,omitempty"`
+	OriginalAmount        int64          `json:"original_amount_minor"`
+	RefundedAmount        int64          `json:"refunded_amount_minor"`
+	RemainingRefundable   int64          `json:"remaining_refundable_minor"`
+	Entries               []ledger.Entry `json:"entries"`
+	OccurredAt            time.Time      `json:"occurred_at"`
+}
+
+// NewTransactionReversed builds the event for a committed refund.
+// Callers enqueue it inside the reversal transaction, alongside the
+// reversing transaction's transaction_posted event; an idempotent
+// retry must not build or enqueue either again. The dedupe key is
+// one per reversal, so a double-enqueue collides instead of
+// double-notifying.
+func NewTransactionReversed(view ledger.ReversalView, at time.Time) (Event, error) {
+	r := view.Reversal
+	payload, err := json.Marshal(TransactionReversedPayload{
+		Version: PayloadVersion, ReversalID: r.ID,
+		OriginalTransactionID: r.OriginalTransactionID,
+		TransactionID:         r.TransactionID,
+		Amount:                r.Amount, Currency: r.Currency, Reason: r.Reason,
+		OriginalAmount:      view.OriginalAmount,
+		RefundedAmount:      view.RefundedAmount,
+		RemainingRefundable: view.RemainingRefundable,
+		Entries:             append([]ledger.Entry(nil), r.Entries...),
+		OccurredAt:          at,
+	})
+	if err != nil {
+		return Event{}, fmt.Errorf("marshal transaction_reversed payload: %w", err)
+	}
+	return newEvent(EventTransactionReversed, AggregateReversal, r.ID,
+		"transaction_reversed:"+r.ID, payload, at)
 }
