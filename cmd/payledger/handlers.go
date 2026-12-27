@@ -23,6 +23,12 @@ import (
 //	POST /v1/holds/{id}/release        release without moving money
 //	GET  /v1/holds/{id}                read one hold
 //	GET  /v1/accounts/{id}/balance     posted / held / available
+//
+// Refunds and reversals (Day 6):
+//
+//	POST /v1/transactions/{id}/reversals  refund all/part of a transaction
+//	GET  /v1/transactions/{id}            transaction + refund position
+//	GET  /v1/reversals/{id}               one reversal + refund position
 
 func newMux(l ledgerService) http.Handler {
 	mux := http.NewServeMux()
@@ -153,7 +159,113 @@ func newMux(l ledgerService) http.Handler {
 		writeJSON(w, 200, holdJSON(hold, false, ""))
 	})
 
+	mux.HandleFunc("POST /v1/transactions/{id}/reversals", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			IdempotencyKey string `json:"idempotency_key"`
+			// AmountMinor omitted/0 refunds everything that remains;
+			// a smaller amount is a partial refund (simple
+			// two-account transfers only, see docs/refunds-and-reversals.md).
+			AmountMinor int64  `json:"amount_minor,omitempty"`
+			Reason      string `json:"reason,omitempty"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeError(w, errors.New("invalid JSON body"), 422)
+			return
+		}
+		view, dup, err := l.ReverseTransaction(r.Context(), ledger.ReverseTransactionRequest{
+			IdempotencyKey:        req.IdempotencyKey,
+			OriginalTransactionID: strings.TrimSpace(r.PathValue("id")),
+			Amount:                req.AmountMinor,
+			Reason:                req.Reason,
+		})
+		if err != nil {
+			writeError(w, err, statusFor(err))
+			return
+		}
+		writeJSON(w, 201, reversalJSON(view, dup))
+	})
+
+	mux.HandleFunc("GET /v1/transactions/{id}", func(w http.ResponseWriter, r *http.Request) {
+		view, err := l.GetTransaction(r.Context(), strings.TrimSpace(r.PathValue("id")))
+		if err != nil {
+			writeError(w, err, statusFor(err))
+			return
+		}
+		writeJSON(w, 200, transactionJSON(view))
+	})
+
+	mux.HandleFunc("GET /v1/reversals/{id}", func(w http.ResponseWriter, r *http.Request) {
+		view, err := l.GetReversal(r.Context(), strings.TrimSpace(r.PathValue("id")))
+		if err != nil {
+			writeError(w, err, statusFor(err))
+			return
+		}
+		writeJSON(w, 200, reversalJSON(view, false))
+	})
+
 	return mux
+}
+
+// reversalJSON is the wire shape of a reversal: the link back to
+// the original, the reversing entries, and the original's refund
+// position after this refund. The idempotency key is not echoed:
+// it is a client retry token, and the client already knows it.
+func reversalJSON(view ledger.ReversalView, duplicate bool) map[string]any {
+	r := view.Reversal
+	out := map[string]any{
+		"id":                         r.ID,
+		"original_transaction_id":    r.OriginalTransactionID,
+		"transaction_id":             r.TransactionID,
+		"amount_minor":               r.Amount,
+		"currency":                   r.Currency,
+		"entries":                    r.Entries,
+		"original_amount_minor":      view.OriginalAmount,
+		"refunded_amount_minor":      view.RefundedAmount,
+		"remaining_refundable_minor": view.RemainingRefundable,
+		"created_at":                 r.CreatedAt.Format(time.RFC3339),
+		"duplicate":                  duplicate,
+	}
+	if r.Reason != "" {
+		out["reason"] = r.Reason
+	}
+	return out
+}
+
+// transactionJSON is the wire shape of a transaction plus its
+// refund position. is_reversal marks a reversing transaction (with
+// reversal_of_transaction_id naming what it refunds); reversals
+// lists the refunds issued against an original, oldest first.
+func transactionJSON(view ledger.TransactionView) map[string]any {
+	tx := view.Transaction
+	out := map[string]any{
+		"id":                         tx.ID,
+		"currency":                   tx.Currency,
+		"entries":                    tx.Entries,
+		"created_at":                 tx.CreatedAt.Format(time.RFC3339),
+		"original_amount_minor":      view.OriginalAmount,
+		"refunded_amount_minor":      view.RefundedAmount,
+		"remaining_refundable_minor": view.RemainingRefundable,
+		"is_reversal":                view.Reversal != nil,
+	}
+	if view.Reversal != nil {
+		out["reversal_id"] = view.Reversal.ID
+		out["reversal_of_transaction_id"] = view.Reversal.OriginalTransactionID
+	}
+	refunds := make([]map[string]any, 0, len(view.Reversals))
+	for _, r := range view.Reversals {
+		refund := map[string]any{
+			"id":             r.ID,
+			"transaction_id": r.TransactionID,
+			"amount_minor":   r.Amount,
+			"created_at":     r.CreatedAt.Format(time.RFC3339),
+		}
+		if r.Reason != "" {
+			refund["reason"] = r.Reason
+		}
+		refunds = append(refunds, refund)
+	}
+	out["reversals"] = refunds
+	return out
 }
 
 // holdJSON is the wire shape of a hold. Reserve/capture idempotency
@@ -188,11 +300,14 @@ func holdJSON(h ledger.Hold, duplicate bool, captureTxID string) map[string]any 
 
 func statusFor(err error) int {
 	switch {
-	case errors.Is(err, ledger.ErrUnknownAccount), errors.Is(err, ledger.ErrUnknownHold):
+	case errors.Is(err, ledger.ErrUnknownAccount), errors.Is(err, ledger.ErrUnknownHold),
+		errors.Is(err, ledger.ErrUnknownTransaction), errors.Is(err, ledger.ErrUnknownReversal):
 		return 404
 	case errors.Is(err, ledger.ErrAccountExists),
 		errors.Is(err, ledger.ErrHoldNotActive),
-		errors.Is(err, ledger.ErrCaptureKeyReused):
+		errors.Is(err, ledger.ErrCaptureKeyReused),
+		errors.Is(err, ledger.ErrReversalKeyReused),
+		errors.Is(err, ledger.ErrCannotReverseReversal):
 		return 409
 	default:
 		return 422

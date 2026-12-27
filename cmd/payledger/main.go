@@ -29,6 +29,9 @@ type ledgerService interface {
 	CaptureHold(ctx context.Context, holdID, captureKey string, amount int64) (ledger.Hold, string, bool, error)
 	ReleaseHold(ctx context.Context, holdID string) (ledger.Hold, bool, error)
 	GetHold(ctx context.Context, holdID string) (ledger.Hold, error)
+	ReverseTransaction(ctx context.Context, req ledger.ReverseTransactionRequest) (ledger.ReversalView, bool, error)
+	GetReversal(ctx context.Context, reversalID string) (ledger.ReversalView, error)
+	GetTransaction(ctx context.Context, txID string) (ledger.TransactionView, error)
 }
 
 // journalService adapts *ledger.Ledger; the context is unused because
@@ -59,6 +62,15 @@ func (j journalService) ReleaseHold(_ context.Context, holdID string) (ledger.Ho
 func (j journalService) GetHold(_ context.Context, holdID string) (ledger.Hold, error) {
 	return j.l.GetHold(holdID)
 }
+func (j journalService) ReverseTransaction(_ context.Context, req ledger.ReverseTransactionRequest) (ledger.ReversalView, bool, error) {
+	return j.l.ReverseTransaction(req)
+}
+func (j journalService) GetReversal(_ context.Context, reversalID string) (ledger.ReversalView, error) {
+	return j.l.GetReversal(reversalID)
+}
+func (j journalService) GetTransaction(_ context.Context, txID string) (ledger.TransactionView, error) {
+	return j.l.GetTransaction(txID)
+}
 
 // pgService adapts *pgstore.Store, passing the request context
 // through so a disconnected client cancels its database work.
@@ -87,6 +99,15 @@ func (p pgService) ReleaseHold(ctx context.Context, holdID string) (ledger.Hold,
 }
 func (p pgService) GetHold(ctx context.Context, holdID string) (ledger.Hold, error) {
 	return p.s.GetHold(ctx, holdID)
+}
+func (p pgService) ReverseTransaction(ctx context.Context, req ledger.ReverseTransactionRequest) (ledger.ReversalView, bool, error) {
+	return p.s.ReverseTransaction(ctx, req)
+}
+func (p pgService) GetReversal(ctx context.Context, reversalID string) (ledger.ReversalView, error) {
+	return p.s.GetReversal(ctx, reversalID)
+}
+func (p pgService) GetTransaction(ctx context.Context, txID string) (ledger.TransactionView, error) {
+	return p.s.GetTransaction(ctx, txID)
 }
 
 func main() {
