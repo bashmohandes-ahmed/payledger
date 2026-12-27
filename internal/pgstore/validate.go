@@ -133,3 +133,14 @@ func ValidateCaptureHold(holdID, captureKey string, amount int64) error {
 	}
 	return nil
 }
+
+// ValidateReverseTransaction checks a refund request's shape
+// without the database. It delegates to the ledger's validator:
+// the rules are pure request shape (key present, original named,
+// amount not negative, reason in bounds), and one implementation
+// means the two stores cannot drift. Whether the amount fits what
+// remains of the original is checked inside the reversal
+// transaction, under the account and original-transaction locks.
+func ValidateReverseTransaction(req ledger.ReverseTransactionRequest) error {
+	return ledger.ValidateReversalRequest(req)
+}

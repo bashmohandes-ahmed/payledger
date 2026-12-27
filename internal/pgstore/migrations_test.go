@@ -12,8 +12,8 @@ func TestEmbeddedMigrationsAreWellFormed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Migrations: %v", err)
 	}
-	if len(all) != 4 {
-		t.Fatalf("got %d migrations, want 4 (0001 core, 0002 balances/guard, 0003 outbox, 0004 holds)", len(all))
+	if len(all) != 5 {
+		t.Fatalf("got %d migrations, want 5 (0001 core, 0002 balances/guard, 0003 outbox, 0004 holds, 0005 reversals)", len(all))
 	}
 	for i, m := range all {
 		if m.Version != i+1 {
@@ -28,7 +28,7 @@ func TestEmbeddedMigrationsAreWellFormed(t *testing.T) {
 	}
 	// The schema's load-bearing pieces, pinned so a careless edit to
 	// the SQL is caught in review rather than in production.
-	joined := all[0].Up + all[1].Up + all[2].Up + all[3].Up
+	joined := all[0].Up + all[1].Up + all[2].Up + all[3].Up + all[4].Up
 	for _, want := range []string{
 		"CREATE TABLE accounts",
 		"CREATE TABLE transactions",
@@ -46,6 +46,14 @@ func TestEmbeddedMigrationsAreWellFormed(t *testing.T) {
 		"capture_idempotency_key TEXT UNIQUE",
 		"captured_amount_minor <= amount_minor",
 		"WHERE state = 'active'",
+		"CREATE TABLE reversals",
+		"transaction_id          TEXT NOT NULL UNIQUE",
+		"amount_minor            BIGINT NOT NULL CHECK (amount_minor > 0)",
+		"full_remaining          BOOLEAN NOT NULL DEFAULT false",
+		"CHECK (original_transaction_id <> transaction_id)",
+		"CREATE TRIGGER reversals_within_original",
+		"BEFORE INSERT ON reversals",
+		"already_refunded + NEW.amount_minor > original_amount",
 	} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("embedded migrations missing %q", want)
@@ -59,6 +67,10 @@ func TestEmbeddedMigrationsAreWellFormed(t *testing.T) {
 	}
 	if !strings.Contains(all[3].Down, "DROP TABLE IF EXISTS holds") {
 		t.Fatal("0004 down must drop holds")
+	}
+	if !strings.Contains(all[4].Down, "DROP TABLE IF EXISTS reversals") ||
+		!strings.Contains(all[4].Down, "DROP TRIGGER IF EXISTS reversals_within_original") {
+		t.Fatal("0005 down must drop the reversal guard and table")
 	}
 }
 

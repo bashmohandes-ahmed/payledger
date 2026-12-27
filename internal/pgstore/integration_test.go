@@ -55,7 +55,7 @@ func TestIntegrationPostgresStore(t *testing.T) {
 	// Disposable database only: start from a clean schema, and prove
 	// down-then-up migrations work by rolling back and re-applying.
 	for _, stmt := range []string{
-		`DROP TABLE IF EXISTS entries, account_balances, outbox_events, holds, transactions, accounts, schema_migrations CASCADE`,
+		`DROP TABLE IF EXISTS entries, account_balances, outbox_events, holds, reversals, transactions, accounts, schema_migrations CASCADE`,
 		`DROP FUNCTION IF EXISTS payledger_check_transaction_balanced() CASCADE`,
 	} {
 		if _, err := db.ExecContext(ctx, stmt); err != nil {
@@ -66,8 +66,8 @@ func TestIntegrationPostgresStore(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Migrate: %v", err)
 	}
-	if len(applied) != 4 {
-		t.Fatalf("Migrate applied %v, want [1 2 3 4]", applied)
+	if len(applied) != 5 {
+		t.Fatalf("Migrate applied %v, want [1 2 3 4 5]", applied)
 	}
 	if again, err := s.Migrate(ctx); err != nil || len(again) != 0 {
 		t.Fatalf("second Migrate = %v, %v; want no-op", again, err)
@@ -258,9 +258,139 @@ func TestIntegrationPostgresStore(t *testing.T) {
 		t.Fatalf("OutboxStats after holds = %+v, %v; want 9 pending (2 left + 7 hold/capture)", stats, err)
 	}
 
+	// Reversals (Day 6): refund part of the capture transaction,
+	// then the remainder. The capture is an ordinary transaction;
+	// the hold stays captured. Bob has 1000 posted, alice -1000.
+	partial, dup, err := s.ReverseTransaction(ctx, ledger.ReverseTransactionRequest{
+		IdempotencyKey: "refund-1", OriginalTransactionID: captureTx, Amount: 400,
+		Reason: "item returned",
+	})
+	if err != nil || dup || partial.Reversal.Amount != 400 ||
+		partial.OriginalAmount != 1000 || partial.RefundedAmount != 400 ||
+		partial.RemainingRefundable != 600 {
+		t.Fatalf("partial refund = %+v dup=%v err=%v", partial, dup, err)
+	}
+	if again, dup, err := s.ReverseTransaction(ctx, ledger.ReverseTransactionRequest{
+		IdempotencyKey: "refund-1", OriginalTransactionID: captureTx, Amount: 400,
+		Reason: "item returned",
+	}); err != nil || !dup || again.Reversal.ID != partial.Reversal.ID {
+		t.Fatalf("refund retry = %+v dup=%v err=%v", again, dup, err)
+	}
+	if _, _, err := s.ReverseTransaction(ctx, ledger.ReverseTransactionRequest{
+		IdempotencyKey: "refund-1", OriginalTransactionID: captureTx, Amount: 401,
+		Reason: "item returned",
+	}); !errors.Is(err, ledger.ErrReversalKeyReused) {
+		t.Fatalf("refund key conflict err = %v", err)
+	}
+	if _, _, err := s.ReverseTransaction(ctx, ledger.ReverseTransactionRequest{
+		IdempotencyKey: "refund-2", OriginalTransactionID: captureTx, Amount: 601,
+	}); !errors.Is(err, ledger.ErrRefundExceedsOriginal) {
+		t.Fatalf("over-refund err = %v", err)
+	}
+	if _, _, err := s.ReverseTransaction(ctx, ledger.ReverseTransactionRequest{
+		IdempotencyKey: "undo", OriginalTransactionID: partial.Reversal.TransactionID, Amount: 400,
+	}); !errors.Is(err, ledger.ErrCannotReverseReversal) {
+		t.Fatalf("reverse-of-reversal err = %v", err)
+	}
+	if _, _, err := s.ReverseTransaction(ctx, ledger.ReverseTransactionRequest{
+		IdempotencyKey: "ghost", OriginalTransactionID: "tx_nope", Amount: 1,
+	}); !errors.Is(err, ledger.ErrUnknownTransaction) {
+		t.Fatalf("refund unknown tx err = %v", err)
+	}
+	if view, err := s.GetTransaction(ctx, captureTx); err != nil ||
+		view.RefundedAmount != 400 || view.RemainingRefundable != 600 ||
+		len(view.Reversals) != 1 || view.Reversals[0].ID != partial.Reversal.ID {
+		t.Fatalf("capture tx view = %+v, %v", view, err)
+	}
+	if view, err := s.GetReversal(ctx, partial.Reversal.ID); err != nil ||
+		view.Reversal.Reason != "item returned" || view.RemainingRefundable != 600 {
+		t.Fatalf("reversal view = %+v, %v", view, err)
+	}
+	rest, dup, err := s.ReverseTransaction(ctx, ledger.ReverseTransactionRequest{
+		IdempotencyKey: "refund-3", OriginalTransactionID: captureTx, Amount: 0,
+	})
+	if err != nil || dup || rest.Reversal.Amount != 600 || rest.RemainingRefundable != 0 {
+		t.Fatalf("full-remaining refund = %+v dup=%v err=%v", rest, dup, err)
+	}
+	if b, _ := s.Balance(ctx, "bob"); b != 2000 {
+		t.Fatalf("bob after refunds = %d, want 2000 (capture fully refunded)", b)
+	}
+	if b, _ := s.Balance(ctx, "alice"); b != -2000 {
+		t.Fatalf("alice after refunds = %d, want -2000", b)
+	}
+	// Each refund enqueued transaction_posted + transaction_reversed;
+	// retries and refused refunds enqueued nothing.
+	stats, err = s.OutboxStats(ctx, time.Now().UTC())
+	if err != nil || stats.Pending != 9+4 {
+		t.Fatalf("OutboxStats after reversals = %+v, %v; want 13 pending (9 + 2x2 refund events)", stats, err)
+	}
+
+	// Journal import carries reversals: a journal-era payment and
+	// partial refund import with IDs preserved, emit no events, and
+	// re-import as duplicates.
+	revJournalPath := filepath.Join(t.TempDir(), "reversals.journal")
+	rj, err := store.Open(revJournalPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rl := ledger.NewWithJournal(rj)
+	for _, id := range []string{"alice", "bob"} {
+		if err := rl.OpenAccount(id, "EUR"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	journalPay, _, err := rl.Post("pay-200", "EUR", []ledger.Entry{
+		{Account: "alice", Amount: -700}, {Account: "bob", Amount: 700},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := rl.ReverseTransaction(ledger.ReverseTransactionRequest{
+		IdempotencyKey: "refund-200", OriginalTransactionID: journalPay, Amount: 200,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rj.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rj2, err := store.Open(revJournalPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rj2.Close()
+	rep, err = ImportJournal(ctx, rj2, s, ImportOptions{})
+	if err != nil {
+		t.Fatalf("import journal with reversal: %v", err)
+	}
+	if rep.ReversalsPlanned != 1 || rep.ReversalsAdded != 1 || rep.ReversalsDup != 0 {
+		t.Fatalf("reversal import report = %+v", rep)
+	}
+	if b, _ := s.Balance(ctx, "bob"); b != 2500 { // 2000 + 700 - 200
+		t.Fatalf("bob after reversal import = %d, want 2500", b)
+	}
+	rj3, err := store.Open(revJournalPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rj3.Close()
+	rep, err = ImportJournal(ctx, rj3, s, ImportOptions{})
+	if err != nil {
+		t.Fatalf("re-import journal with reversal: %v", err)
+	}
+	if rep.ReversalsAdded != 0 || rep.ReversalsDup != 1 {
+		t.Fatalf("reversal re-import report = %+v", rep)
+	}
+	if b, _ := s.Balance(ctx, "bob"); b != 2500 {
+		t.Fatalf("re-import moved money: bob = %d", b)
+	}
+	stats, err = s.OutboxStats(ctx, time.Now().UTC())
+	if err != nil || stats.Pending != 13 {
+		t.Fatalf("OutboxStats after reversal import = %+v, %v; want still 13 (import emits nothing)", stats, err)
+	}
+
 	// Roll everything back and re-apply: down migrations must work.
 	rolled, err := s.MigrateDown(ctx, 0)
-	if err != nil || len(rolled) != 4 {
+	if err != nil || len(rolled) != 5 {
 		t.Fatalf("MigrateDown = %v, %v", rolled, err)
 	}
 	if _, err := s.Migrate(ctx); err != nil {
