@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/bashmohandes-ahmed/payledger/internal/apimiddleware"
 	"github.com/bashmohandes-ahmed/payledger/internal/ledger"
 	"github.com/bashmohandes-ahmed/payledger/internal/pgstore"
 	"github.com/bashmohandes-ahmed/payledger/internal/store"
@@ -111,15 +112,35 @@ func (p pgService) GetTransaction(ctx context.Context, txID string) (ledger.Tran
 }
 
 func main() {
+	// Hardening config first, before opening any store: with no
+	// API keys and no explicit unauthenticated-dev opt-in, startup
+	// is refused (fail-safe, see apimiddleware.LoadConfig), and
+	// there is no point replaying a journal for a server that
+	// must not serve.
+	cfg, err := apimiddleware.LoadConfig(os.Getenv)
+	if err != nil {
+		log.Fatalf("payledger: %v", err)
+	}
+	log.Printf("payledger %s", cfg.Summary())
+
 	l, closeStore, err := openService(os.Getenv)
 	if err != nil {
 		log.Fatalf("payledger: %v", err)
 	}
 	defer closeStore()
 
-	mux := newMux(l)
-
-	srv := &http.Server{Addr: ":8080", Handler: mux}
+	srv := &http.Server{
+		Addr:    ":8080",
+		Handler: newHandler(l, cfg),
+		// Slow-loris and idle-connection bounds (Day 7 hardening).
+		// Writes get longer than reads: a posting fsyncs or commits
+		// before it answers, and that must not be cut off.
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+	}
 
 	// Graceful shutdown: stop accepting new requests and let in-flight
 	// ones finish. Every acknowledged write is already fsynced, so this
@@ -140,6 +161,14 @@ func main() {
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("payledger: %v", err)
 	}
+}
+
+// newHandler assembles the served HTTP handler: the route mux
+// behind the Day 7 hardening chain (request IDs, security
+// headers, API-key auth, per-key rate limiting). Tests drive this
+// exact assembly, not a parallel one.
+func newHandler(l ledgerService, cfg apimiddleware.Config) http.Handler {
+	return cfg.Wrap(newMux(l))
 }
 
 // openService picks the store from the environment:

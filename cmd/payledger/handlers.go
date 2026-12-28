@@ -3,18 +3,31 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"io"
+	"log"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/bashmohandes-ahmed/payledger/internal/apimiddleware"
 	"github.com/bashmohandes-ahmed/payledger/internal/ledger"
+	"github.com/bashmohandes-ahmed/payledger/internal/pgstore"
 )
 
 // HTTP API. Amounts cross the wire as integer minor units
 // (amount_minor / balance_minor), never floats — the same rule as
-// the ledger core. Errors are {"error": "..."} with a status that
-// distinguishes not-found (404), state conflicts (409: duplicate
-// account, settled hold) and validation/insufficient funds (422).
+// the ledger core.
+//
+// Errors (Day 7) are structured and stable:
+// {"error": {"code": "...", "message": "...", "request_id": "..."}}
+// with a status that distinguishes malformed JSON (400), missing
+// or invalid fields and insufficient funds (422), not-found (404)
+// and state conflicts (409: duplicate account, settled hold).
+// Clients branch on code, never on message text; messages are the
+// sentinel error's own words, without wrapped detail (account IDs,
+// balances) and internal failures collapse to a generic 500 — see
+// apiErrorFor. Authentication, request IDs and rate limiting wrap
+// this mux in internal/apimiddleware; GET /healthz stays open.
 //
 // Holds (Day 5):
 //
@@ -33,17 +46,28 @@ import (
 func newMux(l ledgerService) http.Handler {
 	mux := http.NewServeMux()
 
+	// Liveness only: the process is up. It deliberately does not
+	// probe the store — a health check that fails on a slow disk
+	// gets healthy processes killed; readiness is a separate
+	// concern. Open (no key, no rate limit) via apimiddleware.
+	mux.HandleFunc("GET "+apimiddleware.HealthPath, func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, map[string]string{"status": "ok"})
+	})
+
 	mux.HandleFunc("POST /v1/accounts", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			ID       string `json:"id"`
 			Currency string `json:"currency"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.ID == "" || req.Currency == "" {
-			writeError(w, errors.New("id and currency required"), 422)
+		if !decodeJSON(w, r, &req) {
+			return
+		}
+		if req.ID == "" || req.Currency == "" {
+			writeValidationError(w, r, "id and currency are required")
 			return
 		}
 		if err := l.OpenAccount(r.Context(), req.ID, req.Currency); err != nil {
-			writeError(w, err, statusFor(err))
+			writeDomainError(w, r, err)
 			return
 		}
 		writeJSON(w, 201, map[string]string{"id": req.ID, "currency": req.Currency})
@@ -55,13 +79,16 @@ func newMux(l ledgerService) http.Handler {
 			Currency       string         `json:"currency"`
 			Entries        []ledger.Entry `json:"entries"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.IdempotencyKey == "" {
-			writeError(w, errors.New("idempotency_key required"), 422)
+		if !decodeJSON(w, r, &req) {
+			return
+		}
+		if req.IdempotencyKey == "" {
+			writeValidationError(w, r, "idempotency_key is required")
 			return
 		}
 		id, dup, err := l.Post(r.Context(), req.IdempotencyKey, req.Currency, req.Entries)
 		if err != nil {
-			writeError(w, err, statusFor(err))
+			writeDomainError(w, r, err)
 			return
 		}
 		writeJSON(w, 201, map[string]any{"id": id, "duplicate": dup})
@@ -71,7 +98,7 @@ func newMux(l ledgerService) http.Handler {
 		id := strings.TrimSpace(r.PathValue("id"))
 		b, err := l.Balances(r.Context(), id)
 		if err != nil {
-			writeError(w, err, statusFor(err))
+			writeDomainError(w, r, err)
 			return
 		}
 		// balance_minor is the original Day 1 field (posted balance),
@@ -95,8 +122,7 @@ func newMux(l ledgerService) http.Handler {
 			AmountMinor    int64  `json:"amount_minor"`
 			ExpiresAt      string `json:"expires_at,omitempty"` // RFC 3339
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeError(w, errors.New("invalid JSON body"), 422)
+		if !decodeJSON(w, r, &req) {
 			return
 		}
 		holdReq := ledger.ReserveHoldRequest{
@@ -108,14 +134,14 @@ func newMux(l ledgerService) http.Handler {
 		if req.ExpiresAt != "" {
 			expires, err := time.Parse(time.RFC3339, req.ExpiresAt)
 			if err != nil {
-				writeError(w, errors.New("expires_at must be RFC 3339"), 422)
+				writeValidationError(w, r, "expires_at must be RFC 3339")
 				return
 			}
 			holdReq.ExpiresAt = &expires
 		}
 		hold, dup, err := l.ReserveHold(r.Context(), holdReq)
 		if err != nil {
-			writeError(w, err, statusFor(err))
+			writeDomainError(w, r, err)
 			return
 		}
 		writeJSON(w, 201, holdJSON(hold, dup, ""))
@@ -128,14 +154,13 @@ func newMux(l ledgerService) http.Handler {
 			// amount is a partial capture and releases the remainder.
 			AmountMinor int64 `json:"amount_minor,omitempty"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeError(w, errors.New("invalid JSON body"), 422)
+		if !decodeJSON(w, r, &req) {
 			return
 		}
 		hold, txID, dup, err := l.CaptureHold(r.Context(),
 			strings.TrimSpace(r.PathValue("id")), req.IdempotencyKey, req.AmountMinor)
 		if err != nil {
-			writeError(w, err, statusFor(err))
+			writeDomainError(w, r, err)
 			return
 		}
 		writeJSON(w, 201, holdJSON(hold, dup, txID))
@@ -144,7 +169,7 @@ func newMux(l ledgerService) http.Handler {
 	mux.HandleFunc("POST /v1/holds/{id}/release", func(w http.ResponseWriter, r *http.Request) {
 		hold, dup, err := l.ReleaseHold(r.Context(), strings.TrimSpace(r.PathValue("id")))
 		if err != nil {
-			writeError(w, err, statusFor(err))
+			writeDomainError(w, r, err)
 			return
 		}
 		writeJSON(w, 200, holdJSON(hold, dup, ""))
@@ -153,7 +178,7 @@ func newMux(l ledgerService) http.Handler {
 	mux.HandleFunc("GET /v1/holds/{id}", func(w http.ResponseWriter, r *http.Request) {
 		hold, err := l.GetHold(r.Context(), strings.TrimSpace(r.PathValue("id")))
 		if err != nil {
-			writeError(w, err, statusFor(err))
+			writeDomainError(w, r, err)
 			return
 		}
 		writeJSON(w, 200, holdJSON(hold, false, ""))
@@ -168,8 +193,7 @@ func newMux(l ledgerService) http.Handler {
 			AmountMinor int64  `json:"amount_minor,omitempty"`
 			Reason      string `json:"reason,omitempty"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeError(w, errors.New("invalid JSON body"), 422)
+		if !decodeJSON(w, r, &req) {
 			return
 		}
 		view, dup, err := l.ReverseTransaction(r.Context(), ledger.ReverseTransactionRequest{
@@ -179,7 +203,7 @@ func newMux(l ledgerService) http.Handler {
 			Reason:                req.Reason,
 		})
 		if err != nil {
-			writeError(w, err, statusFor(err))
+			writeDomainError(w, r, err)
 			return
 		}
 		writeJSON(w, 201, reversalJSON(view, dup))
@@ -188,7 +212,7 @@ func newMux(l ledgerService) http.Handler {
 	mux.HandleFunc("GET /v1/transactions/{id}", func(w http.ResponseWriter, r *http.Request) {
 		view, err := l.GetTransaction(r.Context(), strings.TrimSpace(r.PathValue("id")))
 		if err != nil {
-			writeError(w, err, statusFor(err))
+			writeDomainError(w, r, err)
 			return
 		}
 		writeJSON(w, 200, transactionJSON(view))
@@ -197,13 +221,79 @@ func newMux(l ledgerService) http.Handler {
 	mux.HandleFunc("GET /v1/reversals/{id}", func(w http.ResponseWriter, r *http.Request) {
 		view, err := l.GetReversal(r.Context(), strings.TrimSpace(r.PathValue("id")))
 		if err != nil {
-			writeError(w, err, statusFor(err))
+			writeDomainError(w, r, err)
 			return
 		}
 		writeJSON(w, 200, reversalJSON(view, false))
 	})
 
+	// Path-only patterns catch the right path with the wrong
+	// method, and the catch-all catches unknown paths, so routing
+	// failures get the same structured error shape as everything
+	// else instead of net/http's plain text.
+	for path, allow := range map[string]string{
+		apimiddleware.HealthPath:          "GET",
+		"/v1/accounts":                    "POST",
+		"/v1/transactions":                "POST",
+		"/v1/accounts/{id}/balance":       "GET",
+		"/v1/holds":                       "POST",
+		"/v1/holds/{id}/capture":          "POST",
+		"/v1/holds/{id}/release":          "POST",
+		"/v1/holds/{id}":                  "GET",
+		"/v1/transactions/{id}/reversals": "POST",
+		"/v1/transactions/{id}":           "GET",
+		"/v1/reversals/{id}":              "GET",
+	} {
+		mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Allow", allow)
+			apimiddleware.WriteError(w, r, http.StatusMethodNotAllowed,
+				apimiddleware.CodeMethodNotAllowed, "method not allowed for this path")
+		})
+	}
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		apimiddleware.WriteError(w, r, http.StatusNotFound,
+			apimiddleware.CodeNotFound, "no such route")
+	})
+
 	return mux
+}
+
+// maxRequestBody bounds JSON request bodies. Ledger requests are
+// small; a megabyte is generous headroom for a many-entry
+// transaction while refusing to buffer unbounded input.
+const maxRequestBody = 1 << 20
+
+// decodeJSON reads exactly one JSON value from the request body,
+// writing a structured error and returning false on failure:
+// 413 for an oversized body, 400 invalid_json for malformed JSON,
+// trailing data or wrong field types. Decoder detail (byte
+// offsets, Go type names) is not leaked to clients.
+func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxRequestBody))
+	if err := dec.Decode(dst); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			apimiddleware.WriteError(w, r, http.StatusRequestEntityTooLarge,
+				apimiddleware.CodeRequestTooLarge, "request body too large")
+			return false
+		}
+		apimiddleware.WriteError(w, r, http.StatusBadRequest,
+			apimiddleware.CodeInvalidJSON, "request body must be a single valid JSON object")
+		return false
+	}
+	// A second value (or trailing garbage) means the client sent
+	// something other than the one object this API reads.
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		apimiddleware.WriteError(w, r, http.StatusBadRequest,
+			apimiddleware.CodeInvalidJSON, "request body must be a single valid JSON object")
+		return false
+	}
+	return true
+}
+
+func writeValidationError(w http.ResponseWriter, r *http.Request, message string) {
+	apimiddleware.WriteError(w, r, http.StatusUnprocessableEntity,
+		apimiddleware.CodeValidationFailed, message)
 }
 
 // reversalJSON is the wire shape of a reversal: the link back to
@@ -298,28 +388,67 @@ func holdJSON(h ledger.Hold, duplicate bool, captureTxID string) map[string]any 
 	return out
 }
 
-func statusFor(err error) int {
-	switch {
-	case errors.Is(err, ledger.ErrUnknownAccount), errors.Is(err, ledger.ErrUnknownHold),
-		errors.Is(err, ledger.ErrUnknownTransaction), errors.Is(err, ledger.ErrUnknownReversal):
-		return 404
-	case errors.Is(err, ledger.ErrAccountExists),
-		errors.Is(err, ledger.ErrHoldNotActive),
-		errors.Is(err, ledger.ErrCaptureKeyReused),
-		errors.Is(err, ledger.ErrReversalKeyReused),
-		errors.Is(err, ledger.ErrCannotReverseReversal):
-		return 409
-	default:
-		return 422
+// apiErrorFor maps a domain error to its HTTP status, stable
+// machine-readable code and client-safe message. The message is
+// the sentinel's own text: wrapped detail (which account, what
+// balance) stays server-side, so an error response never confirms
+// more about other accounts than the code already says. Anything
+// unrecognised is an internal failure: a generic 500, with the
+// real error logged against the request ID for operators.
+func apiErrorFor(err error) (status int, code, message string) {
+	type mapping struct {
+		target error
+		status int
+		code   string
 	}
+	for _, m := range []mapping{
+		{ledger.ErrUnknownAccount, 404, "unknown_account"},
+		{ledger.ErrUnknownHold, 404, "unknown_hold"},
+		{ledger.ErrUnknownTransaction, 404, "unknown_transaction"},
+		{ledger.ErrUnknownReversal, 404, "unknown_reversal"},
+		{ledger.ErrAccountExists, 409, "account_exists"},
+		{ledger.ErrHoldNotActive, 409, "hold_not_active"},
+		{ledger.ErrCaptureKeyReused, 409, "capture_key_reused"},
+		{ledger.ErrReversalKeyReused, 409, "reversal_key_reused"},
+		{ledger.ErrCannotReverseReversal, 409, "cannot_reverse_reversal"},
+		{ledger.ErrUnbalanced, 422, "unbalanced_entries"},
+		{ledger.ErrCurrencyMismatch, 422, "currency_mismatch"},
+		{ledger.ErrEmptyEntries, 422, "empty_entries"},
+		{ledger.ErrZeroAmount, 422, "zero_amount_entry"},
+		{ledger.ErrEmptyAccountID, 422, "empty_account_id"},
+		{ledger.ErrInvalidCurrency, 422, "invalid_currency"},
+		{ledger.ErrEmptyIdempotencyKey, 422, "empty_idempotency_key"},
+		{ledger.ErrInsufficientAvailable, 422, "insufficient_available_balance"},
+		{ledger.ErrInvalidHoldAmount, 422, "invalid_hold_amount"},
+		{ledger.ErrCaptureExceedsHold, 422, "capture_exceeds_hold"},
+		{ledger.ErrHoldSameAccount, 422, "hold_same_account"},
+		{ledger.ErrHoldExpiryInPast, 422, "hold_expiry_in_past"},
+		{ledger.ErrInvalidReversalAmount, 422, "invalid_reversal_amount"},
+		{ledger.ErrRefundExceedsOriginal, 422, "refund_exceeds_original"},
+		{ledger.ErrPartialReversalUnsupported, 422, "partial_reversal_unsupported"},
+		{ledger.ErrInvalidReversalReason, 422, "invalid_reversal_reason"},
+		{pgstore.ErrAmountOverflow, 422, "amount_overflow"},
+		{pgstore.ErrTransactionExists, 409, "transaction_exists"},
+	} {
+		if errors.Is(err, m.target) {
+			return m.status, m.code, m.target.Error()
+		}
+	}
+	return 500, apimiddleware.CodeInternal, "internal error"
+}
+
+func writeDomainError(w http.ResponseWriter, r *http.Request, err error) {
+	status, code, message := apiErrorFor(err)
+	if status == 500 {
+		// The one place internal detail goes: the server log,
+		// tied to the request ID the client can quote. API keys
+		// never appear in domain errors, so this cannot leak one.
+		log.Printf("payledger request_id=%s internal error: %v",
+			apimiddleware.RequestIDFromContext(r.Context()), err)
+	}
+	apimiddleware.WriteError(w, r, status, code, message)
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
-}
-
-func writeError(w http.ResponseWriter, err error, status int) {
-	writeJSON(w, status, map[string]string{"error": err.Error()})
+	apimiddleware.WriteJSON(w, status, v)
 }
