@@ -21,6 +21,14 @@ Money movement is unforgiving: balances must never drift, retries must never dou
   part (capture posts a real balanced transaction, remainder
   released) or release; optional expiry. Same semantics in journal
   and Postgres modes — see [docs/holds.md](docs/holds.md).
+- **API hardening** — labelled API keys (SHA-256 digests only,
+  constant-time compare, fail-closed startup: no keys and no
+  explicit dev opt-in means the server refuses to serve),
+  request IDs on every response, structured errors with stable
+  codes (`{"error":{"code":…,"message":…,"request_id":…}}`),
+  per-key token-bucket rate limiting with `Retry-After`, an open
+  `GET /healthz` liveness endpoint — see
+  [docs/api-hardening.md](docs/api-hardening.md).
 - **Refunds and reversals** — a refund is a new balanced reversing
   transaction linked to the original, never an edit. Partial
   refunds accumulate against a cumulative cap (never past what the
@@ -37,10 +45,14 @@ Go is the language of payment and infrastructure teams at companies across Germa
 
 ```bash
 go test ./... -race        # full test suite with race detector
-go run ./cmd/payledger     # HTTP API on :8080
+# HTTP API on :8080 — fail-closed: configure keys, or opt into
+# unauthenticated local development explicitly (never expose it)
+PAYLEDGER_API_KEYS="checkout:$(openssl rand -hex 32)" go run ./cmd/payledger
+PAYLEDGER_ALLOW_UNAUTHENTICATED=1 go run ./cmd/payledger   # local dev only
 ```
 
 ```bash
+# with API keys configured, add: -H "Authorization: Bearer $API_KEY"
 # open accounts
 curl -XPOST localhost:8080/v1/accounts -d '{"id":"alice","currency":"EUR"}'
 curl -XPOST localhost:8080/v1/accounts -d '{"id":"bob","currency":"EUR"}'
@@ -124,6 +136,7 @@ Full 30-day plan in [docs/ROADMAP.md](docs/ROADMAP.md); daily progress in
 - Day 4: transactional outbox + relay (leases, backoff, dead-letter) ✅
 - Day 5: holds/authorisations — reserve/capture/release, available vs posted ✅
 - Day 6: refunds and reversals — reversing entries linked to the original, cumulative cap ✅
+- Day 7: API hardening — API keys, request IDs, structured errors, rate limiting ✅
 - Webhooks with signed payloads + retry/backoff
 - FX conversion service, fees, limits & fraud checks
 - Load tests with published numbers, OpenAPI spec, Docker/Kubernetes

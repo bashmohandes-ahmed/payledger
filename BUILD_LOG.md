@@ -251,3 +251,67 @@ was verified — no placeholder features, no invented numbers.
   (`PAYLEDGER_TEST_DATABASE_URL`); it must run before real money
   trusts Postgres refunds.
 - files: 81 in repo (13 new today), race-detector test suite green
+
+## Day 7 — 2026-12-28: API hardening (keys, request IDs, structured errors, rate limiting)
+
+- `internal/apimiddleware` (new package, stdlib only): the HTTP
+  front door, as composable middleware — request ID → security
+  headers → API-key auth → per-key rate limit → handlers, so even
+  401/429/routing refusals carry a request ID.
+- API keys: `PAYLEDGER_API_KEYS="label:key,…"` (bare keys get
+  `key-N` labels; rotation = add label, move clients, remove old).
+  Only SHA-256 digests are stored, compared in constant time
+  against every entry; key material never reaches logs, errors,
+  config summaries or responses (parse errors name entry/label,
+  not the entry). `Authorization: Bearer` or `X-API-Key`; both
+  present and disagreeing is refused; missing/wrong/ambiguous all
+  return the identical structured 401. Keys must be 16–512 chars.
+- Fail-safe startup: no keys and no explicit
+  `PAYLEDGER_ALLOW_UNAUTHENTICATED=1` refuses to start with
+  instructions — a forgotten env var must never silently serve
+  money movement unauthenticated. Dev opt-in logs a loud warning;
+  configured keys always win over the opt-in. `GET /healthz`
+  (new) stays open in every mode: liveness only, no key, no rate
+  limit, no store/config detail.
+- Request IDs: valid inbound `X-Request-ID` (8–128 chars of
+  `[A-Za-z0-9._-]`) honoured, malformed replaced with generated
+  `req_<128-bit hex>` — never reflected into logs. Echoed on
+  every response and embedded as `request_id` in error bodies.
+- Structured errors everywhere: `{"error":{"code","message",
+  "request_id"}}`, replacing the Day 1–6 flat string shape
+  (deliberate pre-1.0 break). Every ledger sentinel maps to a
+  stable code (`unknown_account`, `insufficient_available_balance`,
+  …) with the sentinel's own message — wrapped detail stripped.
+  Malformed JSON 400 `invalid_json`, missing fields 422
+  `validation_failed`, unknown route 404 `not_found`, wrong
+  method 405 + `Allow`, body over 1 MiB 413, unrecognised
+  failures a generic 500 `internal_error` with the real error
+  logged against the request ID (previously: 422 with raw text).
+- Rate limiting: per-key-label token bucket
+  (`PAYLEDGER_RATE_LIMIT_RPS`, default 100, `0` disables;
+  `PAYLEDGER_RATE_LIMIT_BURST`, default ceil(RPS)), 429 +
+  `Retry-After`, `X-RateLimit-Limit/Remaining/Reset` on allowed
+  responses; per-IP fallback in unauthenticated dev mode
+  (`X-Forwarded-For` never trusted). Server read/write/idle
+  timeouts and header/body bounds added. See
+  `docs/api-hardening.md`, ADR 0006.
+- Tests: key parsing/auth outcomes incl. no-leak error strings,
+  request-ID honour/replace/uniqueness, bucket burst/refill/cap/
+  isolation and exactly-burst-many under 200-way concurrency,
+  config fail-safe/dev/keys-win/invalid values, assembled chain,
+  end-to-end handler errors (401/400/404/405/409/413/422 shapes,
+  500 non-leakage). Full suite green under `go vet` and
+  `go test ./... -race`, plus a smoke run of the real binary:
+  startup refusal without keys, health open, structured 401,
+  keyed 201 with honoured request ID, burst exhaustion → 429
+  with `Retry-After`, key absent from the server log.
+- Honest limits: rate-limit state is in-memory per process
+  (N replicas ⇒ N× effective limit; shared limiter belongs with
+  Day 25 multi-tenancy), keys have no scopes yet (any valid key
+  calls every endpoint), unauthenticated floods are the reverse
+  proxy's problem, TLS is terminated in front (bearer keys over
+  cleartext are given away), and no Postgres server was available
+  in this environment, so no live-Postgres result is claimed
+  (middleware is store-agnostic; gated integration test
+  unchanged, `PAYLEDGER_TEST_DATABASE_URL`).
+- files: 96 in repo (15 new today), race-detector test suite green

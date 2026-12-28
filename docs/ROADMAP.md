@@ -26,8 +26,11 @@ features, correctness before scale.
       (Cumulative partial refunds capped at what the original moved;
       multi-account originals reverse in full only; both stores,
       transaction_reversed outbox event in Postgres mode — see ADR 0005.)
-- [ ] Day 7 — API hardening: API keys, request IDs, structured errors,
+- [x] Day 7 — API hardening: API keys, request IDs, structured errors,
       rate limiting.
+      (Fail-closed startup without keys unless dev mode is opted
+      into; digests only, constant-time compare; per-key token
+      bucket, in-memory per process — see ADR 0006.)
 - [ ] Day 8 — Webhooks: signed payloads (HMAC), retry with backoff,
       delivery log.
 - [ ] Day 9 — Fees: fee accounts and configurable fee rules applied as
