@@ -49,6 +49,14 @@ const (
 	// movement and the cumulative refunded total atomically — never
 	// a refund whose cap accounting was lost.
 	RecordTransactionReversed = "transaction_reversed"
+	// TransactionWithFee (Day 9): one record carries the fee charge,
+	// the rule snapshot it was charged under and the balanced
+	// entries (payer debited principal+fee, payee credited
+	// principal, fee account credited the fee as its own entry), so
+	// recovery restores the charge and the money movement
+	// atomically — and can recompute the fee from the rule to prove
+	// the journal was not tampered with.
+	RecordTransactionWithFee = "transaction_with_fee"
 )
 
 var (
@@ -83,6 +91,11 @@ type Entry struct {
 // key), Currency, Amount (the resolved refund amount), Reason,
 // FullRemaining (the client asked for "all that remains" rather
 // than naming an amount) and the reversing Entries.
+// transaction_with_fee uses FeeChargeID, AccountID (the payer),
+// DestinationID (the payee), FeeAccountID, TxID, IdempotencyKey
+// (the client's fee key), Currency, Amount (the principal),
+// FeeAmount (the charged fee), FeeRule (the rule snapshot) and the
+// balanced Entries.
 type Record struct {
 	Type           string     `json:"type"`
 	AccountID      string     `json:"account_id,omitempty"`
@@ -90,15 +103,32 @@ type Record struct {
 	HoldID         string     `json:"hold_id,omitempty"`
 	ReversalID     string     `json:"reversal_id,omitempty"`
 	OriginalTxID   string     `json:"original_tx_id,omitempty"`
+	FeeChargeID    string     `json:"fee_charge_id,omitempty"`
+	FeeAccountID   string     `json:"fee_account_id,omitempty"`
 	TxID           string     `json:"tx_id,omitempty"`
 	IdempotencyKey string     `json:"idempotency_key,omitempty"`
 	Currency       string     `json:"currency,omitempty"`
 	Amount         int64      `json:"amount_minor,omitempty"`
+	FeeAmount      int64      `json:"fee_amount_minor,omitempty"`
+	FeeRule        *FeeRule   `json:"fee_rule,omitempty"`
 	Entries        []Entry    `json:"entries,omitempty"`
 	Reason         string     `json:"reason,omitempty"`
 	FullRemaining  bool       `json:"full_remaining,omitempty"`
 	ExpiresAt      *time.Time `json:"expires_at,omitempty"`
 	Timestamp      time.Time  `json:"timestamp"`
+}
+
+// FeeRule mirrors ledger.FeeRule (minus Currency, which the record
+// already carries), redeclared here for the same import-cycle
+// reason as Entry. It is the rule snapshot a fee was charged
+// under, kept so recovery can recompute the fee and an auditor can
+// see exactly which schedule produced the number.
+type FeeRule struct {
+	BasisPoints int64  `json:"basis_points,omitempty"`
+	FixedMinor  int64  `json:"fixed_minor,omitempty"`
+	MinMinor    int64  `json:"min_minor,omitempty"`
+	MaxMinor    int64  `json:"max_minor,omitempty"`
+	Rounding    string `json:"rounding,omitempty"`
 }
 
 // envelope is the on-disk wrapper. Data stays raw so the CRC covers the
