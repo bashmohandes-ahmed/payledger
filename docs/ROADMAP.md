@@ -31,10 +31,19 @@ features, correctness before scale.
       (Fail-closed startup without keys unless dev mode is opted
       into; digests only, constant-time compare; per-key token
       bucket, in-memory per process — see ADR 0006.)
-- [ ] Day 8 — Webhooks: signed payloads (HMAC), retry with backoff,
+- [x] Day 8 — Webhooks: signed payloads (HMAC), retry with backoff,
       delivery log.
-- [ ] Day 9 — Fees: fee accounts and configurable fee rules applied as
+      (Signing landed 2026-12-28; delivery engine, retry
+      classification and delivery log 2026-12-29 on an in-memory
+      store — migration 0006 defines the Postgres tables, pgstore
+      wiring not yet built, so no durable/Postgres delivery is
+      claimed — see ADR 0007.)
+- [x] Day 9 — Fees: fee accounts and configurable fee rules applied as
       explicit entries, never hidden adjustments.
+      (Payer-on-top model in journal/in-memory mode: bps + fixed
+      rules with min/max clamps and explicit rounding, journaled
+      with the rule snapshot — no HTTP endpoint or Postgres wiring
+      yet, so neither is claimed — see ADR 0008.)
 - [ ] Day 10 — FX conversion: rate quotes with expiry, conversion as a
       balanced multi-currency transaction through FX clearing accounts.
 - [ ] Day 11 — Limits and fraud checks: per-account velocity limits,

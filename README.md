@@ -29,6 +29,13 @@ Money movement is unforgiving: balances must never drift, retries must never dou
   per-key token-bucket rate limiting with `Retry-After`, an open
   `GET /healthz` liveness endpoint — see
   [docs/api-hardening.md](docs/api-hardening.md).
+- **Webhooks** — signed deliveries (HMAC-SHA256, replay window) of
+  outbox events to registered endpoints, with retry classification
+  (429/5xx/network retry with backoff and `Retry-After`; other 4xx
+  dead immediately) and a per-endpoint/per-event delivery log that
+  never contains secrets. Delivery currently runs on an in-memory
+  store; migration 0006 defines the Postgres tables and the durable
+  wiring is not built yet — see [docs/webhooks.md](docs/webhooks.md).
 - **Refunds and reversals** — a refund is a new balanced reversing
   transaction linked to the original, never an edit. Partial
   refunds accumulate against a cumulative cap (never past what the
@@ -36,6 +43,14 @@ Money movement is unforgiving: balances must never drift, retries must never dou
   originals reverse in full by exact mirroring; a reversal cannot
   itself be reversed. Same semantics in journal and Postgres modes
   — see [docs/refunds-and-reversals.md](docs/refunds-and-reversals.md).
+- **Fees** — configurable rules (basis points + fixed amount,
+  min/max clamps, explicit half-up/floor/ceil rounding, integer
+  arithmetic only) applied as explicit entries, never hidden
+  adjustments: payer debited principal+fee, payee credited the
+  full principal, fee account credited the fee as its own line.
+  Idempotent per client key, journaled with the rule snapshot.
+  Currently a Go API in journal/in-memory mode — no HTTP endpoint
+  or Postgres wiring yet — see [docs/fees.md](docs/fees.md).
 
 ## Why Go
 
@@ -137,8 +152,9 @@ Full 30-day plan in [docs/ROADMAP.md](docs/ROADMAP.md); daily progress in
 - Day 5: holds/authorisations — reserve/capture/release, available vs posted ✅
 - Day 6: refunds and reversals — reversing entries linked to the original, cumulative cap ✅
 - Day 7: API hardening — API keys, request IDs, structured errors, rate limiting ✅
-- Webhooks with signed payloads + retry/backoff
-- FX conversion service, fees, limits & fraud checks
+- Day 8: webhooks — signed payloads, retry classification, delivery log ✅
+- Day 9: fees — configurable rules as explicit entries, never hidden adjustments ✅
+- FX conversion service, limits & fraud checks
 - Load tests with published numbers, OpenAPI spec, Docker/Kubernetes
 
 ## Author
