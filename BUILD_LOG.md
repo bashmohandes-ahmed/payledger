@@ -315,3 +315,140 @@ was verified — no placeholder features, no invented numbers.
   (middleware is store-agnostic; gated integration test
   unchanged, `PAYLEDGER_TEST_DATABASE_URL`).
 - files: 96 in repo (15 new today), race-detector test suite green
+
+## Day 8 — 2026-12-29: webhooks (delivery engine, retry, delivery log)
+
+- Signing core landed the evening of 2026-12-28 (`sign.go` +
+  tests, `docs/webhooks.md`, `examples/webhook-receiver`):
+  HMAC-SHA256 over `"<timestamp>.<payload>"`,
+  `PayLedger-Signature: t=…,v1=…`, 5-minute replay window,
+  multi-signature headers for secret rotation. Today completes
+  Day 8 with delivery; signing was not redone.
+- Endpoints (`internal/webhook/endpoint.go`): URL, resolved secret
+  bytes in memory plus optional `SecretRef` naming where it lives
+  in a secret manager, event-type filter (empty = all types,
+  unknown type names rejected at registration so typos fail
+  loudly), enabled flag. HTTPS required; plain HTTP only for
+  loopback development receivers; URL userinfo/fragments refused;
+  validation errors never echo the URL. `String`/`GoString`
+  redact the secret.
+- Delivery log (`delivery.go`, `store.go`): one record per
+  (endpoint, event) — status `pending`/`failed`/`delivered`/`dead`,
+  completed attempts, next attempt time, last status code/error,
+  timestamps; queryable by endpoint, event or status. The log
+  never holds the secret, response body or endpoint URL. Store
+  interface + thread-safe in-memory implementation: registration
+  (generated IDs, duplicate ID refused, slices never shared),
+  enqueue (duplicate pair refused, so fan-out is safely
+  repeatable), claim-due partitioning so concurrent dispatchers
+  cannot attempt one delivery twice, outcome recording with
+  terminal-state protection, claim release, enable/disable.
+- Dispatcher (`dispatcher.go`): `Enqueue` fans an outbox event out
+  to enabled subscribed endpoints; `ProcessDue` claims and
+  attempts due deliveries; `Dispatch` is both. Each attempt POSTs
+  `outbox.MarshalEnvelope` signed at send time with the existing
+  `Sign`, plus event ID/type and delivery ID headers; envelope
+  attempt number increments per redelivery. Classification: 2xx
+  delivered; 429/5xx/network retryable on the outbox backoff
+  schedule (1s doubling, 5m cap, ±20% jitter), `Retry-After`
+  honoured as a floor and capped at 1h; other 4xx and 3xx dead
+  immediately (receiver refused or is misconfigured — identical
+  bytes cannot change the answer; redirects are not followed, so
+  a signed payload never goes to an unregistered host). Default
+  budget 8 attempts, then dead; 10s per-attempt timeout; endpoint
+  disabled after enqueue defers without consuming attempts and
+  resumes on re-enable. Injected clock and HTTP client.
+- Postgres: migration `0006_webhooks` (`webhook_endpoints`,
+  `webhook_deliveries`) matching the Go model — `secret_ref` only,
+  never the secret; `UNIQUE (endpoint_id, event_id)`; status and
+  delivered-at CHECKs; partial claim index; per-endpoint/per-event
+  log indexes; `ON DELETE RESTRICT` so the audit log and owed
+  deliveries cannot be erased by deleting an endpoint or pruning
+  the outbox. Shape pinned in `migrations_test.go`. See
+  `docs/webhooks.md`, ADR 0007.
+- Tests: endpoint validation/filter/redaction, delivery
+  transitions and validation, store registration/claim/log
+  filters plus concurrent claim partitioning, dispatcher against
+  `httptest` receivers with an injected clock (receiver-side
+  signature verification, repeat-dispatch idempotency, filter +
+  disabled skipping, 500-then-success at the exact backoff time,
+  permanent 400/401/404/422, redirect not followed, 429
+  `Retry-After` honoured/capped, HTTP-date `Retry-After`,
+  max-attempts exhaustion, network-error retry with secret and
+  URL token absent from the log, disable-defer-resume, concurrent
+  dispatchers delivering exactly once each, context cancelled
+  mid-batch neither losing the in-flight outcome nor wedging
+  unattempted claims). Full suite green
+  under `go vet` and `go test ./... -race`.
+- Honest limits: the store is in-memory only — registrations and
+  the delivery log do not survive a restart. Migration 0006
+  defines the tables, but pgstore wiring of the webhook store is
+  not built yet (it needs claim leases and secret resolution), so
+  Postgres-backed delivery does not work today and the migration
+  SQL has not run against a live Postgres (none available in this
+  environment, same limit as Days 3–7). No HTTP API for endpoint
+  management yet (belongs with multi-tenancy, Day 25), attempts
+  within one batch are sequential, and there is no endpoint
+  auto-disable or dead-delivery requeue yet.
+- files: 111 in repo (11 new today: 8 webhook source/test files,
+  migration 0006 up/down, ADR 0007; 100 before today — 96 at
+  Day 7 plus the 4 signing files), race-detector test suite green
+
+## Day 9 — 2026-12-30: fees (explicit entries, never hidden adjustments)
+
+- Model: payer on top. `Ledger.PostWithFee` posts one balanced
+  transaction — payer debited principal+fee, payee credited the
+  full principal, fee account credited the fee as its own visible
+  entry. Split-from-amount (payee shorted by the fee) is not a
+  flag; callers who want that shape post it with `Post`. A zero
+  fee posts exactly the two principal entries (no zero-amount fee
+  line) while the `FeeCharge` records `Fee == 0` explicitly.
+- Rules (`internal/ledger/fees.go`): currency-scoped `FeeRule` —
+  basis points (0..10000; over 100% refused as a configuration
+  error) and/or fixed minor units, optional min/max clamps
+  (0 = no clamp, inverted clamps rejected), explicit rounding for
+  the percentage part (`half_up` default, `floor`, `ceil`).
+  Integer arithmetic only (`math/big` for the product, so a
+  principal near `math.MaxInt64` cannot overflow before division);
+  clamps apply after summing and a maximum clamp before the int64
+  range check; fee or principal+fee overflow is refused, never
+  wrapped. `CalculateFee` is the exported pure quote, same code
+  as the charge.
+- Safety: payer/payee/fee account must be three distinct accounts
+  (fee account = payer would net the fee away — the hidden
+  adjustment this day exists to prevent), fee account must exist
+  and match the rule currency even for a zero fee. Idempotency
+  mirrors reversals: same key + same parameters returns the
+  original charge, different parameters is `ErrFeeKeyReused`,
+  transaction key namespaced `fee:<key>`. Held-funds guard
+  applies to the payer's total debit; full reversal mirrors the
+  fee entry (partial reversal of a three-account original refused,
+  Day 6 rules unchanged).
+- Durability: one `transaction_with_fee` journal record carries
+  charge + rule snapshot + entries, fsynced before balances move;
+  recovery recomputes the fee from the snapshot and rejects
+  records that do not match, including the hidden-fee shape.
+  `store.Record` gained the fee fields and a mirrored `FeeRule`.
+- Tests: bps/fixed maths, rounding boundaries (below/at/above
+  half, tiny fractions, ceil on exact divisions), clamps
+  (min lifting a zero fee, min=max), validation, overflow at the
+  top of int64, explicit-entry conservation, zero-fee shape,
+  idempotent retry never double-charging, key-reuse conflicts,
+  unknown/wrong-currency/same-account, namespace collision,
+  holds guard, full-reversal mirroring, concurrent conservation,
+  journal recovery + tampered-record rejection + journal-failure
+  atomicity. Full suite green under `go vet` and
+  `go test ./... -race`.
+- Honest limits: journal/in-memory mode only. No HTTP endpoint
+  (belongs with Day 12's OpenAPI contract) and no Postgres
+  implementation — no fee table or migration was added for schema
+  nothing writes, the journal importer refuses journals containing
+  fee records rather than dropping them, and no live Postgres was
+  available to verify against (same limit as Days 3–8). No stored
+  fee-schedule registry (rules are per-charge snapshots; schedules
+  belong with Day 25 multi-tenancy), one fee per payment, no
+  tiered rates or partial fee refunds. See `docs/fees.md`,
+  ADR 0008.
+- files: 116 in repo (5 new today: fees.go, fees_test.go,
+  fees_persistence_test.go, docs/fees.md, ADR 0008; 111 at Day 8),
+  race-detector test suite green
