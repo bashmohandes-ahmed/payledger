@@ -13,6 +13,9 @@
 //   - Reversals (Day 6, reversals.go) refund a transaction as a new
 //     reversing transaction linked to the original; cumulative
 //     partial refunds never exceed what the original moved.
+//   - Fees (Day 9, fees.go) charge a configurable rule on top of a
+//     payment as its own explicit entry to a fee account — never a
+//     hidden adjustment to the principal.
 package ledger
 
 import (
@@ -92,6 +95,12 @@ type Ledger struct {
 	reversalByTx       map[string]string // reversing transaction ID -> reversal ID
 	refundedByOriginal map[string]int64  // original transaction ID -> refunded total
 	reversalSeq        int
+	// Fees (Day 9): the charge records, indexed by ID, by client
+	// idempotency key and by the transaction that moved the money.
+	fees     map[string]*FeeCharge
+	feeByKey map[string]string // client fee key -> fee charge ID
+	feeByTx  map[string]string // transaction ID -> fee charge ID
+	feeSeq   int
 	// now is the clock hold expiry reads. A field (not a direct
 	// time.Now call) so tests can move time without sleeping.
 	now func() time.Time
@@ -113,6 +122,9 @@ func New() *Ledger {
 		reversalByKey:      map[string]string{},
 		reversalByTx:       map[string]string{},
 		refundedByOriginal: map[string]int64{},
+		fees:               map[string]*FeeCharge{},
+		feeByKey:           map[string]string{},
+		feeByTx:            map[string]string{},
 		now:                func() time.Time { return time.Now().UTC() },
 	}
 }
@@ -220,6 +232,9 @@ func (l *Ledger) applyRecovered(rec store.Record) error {
 
 	case store.RecordTransactionReversed:
 		return l.applyRecoveredReversal(rec)
+
+	case store.RecordTransactionWithFee:
+		return l.applyRecoveredFee(rec)
 
 	default:
 		return fmt.Errorf("unknown journal record type %q", rec.Type)
