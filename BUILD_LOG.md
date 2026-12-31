@@ -497,3 +497,45 @@ was verified — no placeholder features, no invented numbers.
 - files: 123 in repo (7 new today: internal/fx/fx.go + test,
   ledger fx.go + 2 tests, docs/fx.md, ADR 0009; 116 at Day 9),
   race-detector test suite green
+
+## Day 11 — 2026-12-31: limits and fraud checks (allow / hold / deny)
+
+- Model: three outcomes, not two (`internal/limits`). Allow posts
+  now, Deny never posts with a stable machine-readable reason,
+  Hold parks the payment in a review queue with a TTL instead of
+  forcing a choice between blocking a good customer and waving
+  fraud through. Per-account rules, zero disables a check:
+  single-transaction hard cap, hold-at-or-above threshold,
+  sliding-window velocity in count and in amount. Deny beats
+  hold; a hold threshold above the hard cap is a configuration
+  error because it could never fire.
+- Semantics: held attempts count toward velocity until rejected
+  or expired (exposure is exposure — flooding the queue must not
+  bypass the cap); rejection/expiry release the reservation,
+  approval keeps it. Velocity-denied attempts are not recorded,
+  so a retry storm cannot extend its own lockout. Window is
+  `(at − Window, at]`. Evaluation is idempotent per key (retry
+  returns the original decision and review id; different
+  parameters are `ErrKeyReused`), time is caller-supplied so
+  decisions replay exactly, and window sums are capped against
+  the limit so near-`MaxInt64` amounts cannot wrap under it.
+  One mutex serialises evaluation: exactly cap-many of 50
+  concurrent payments pass a count cap of 10, pinned by test.
+- Tests: cap boundaries (at/above), hold threshold and
+  deny-beats-hold, sliding-window edges, amount cap exactness,
+  overflow refusal, retry-storm non-extension, held-exposure
+  counting, reject/approve reservation handling, review expiry,
+  double-resolve and unknown-review errors, queue ordering and
+  expiry sweep, idempotent retry without duplicate reviews,
+  invalid rules/requests, currency mismatch, concurrency.
+  Full suite green under `go vet` and `go test ./... -race`
+  (315 passing including subtests, 16 new test functions).
+- Honest limits: in-memory only — velocity history and the
+  review queue do not survive a restart, no journal/Postgres
+  wiring, so no durability is claimed. Explicit thresholds, not
+  a fraud model: no scoring or device signals. The package moves
+  no money; HTTP exposure belongs with Day 12's OpenAPI contract.
+  See `docs/limits.md`, ADR 0010.
+- files: 127 in repo (4 new today: internal/limits/limits.go +
+  test, docs/limits.md, ADR 0010; 123 at Day 10),
+  race-detector test suite green
