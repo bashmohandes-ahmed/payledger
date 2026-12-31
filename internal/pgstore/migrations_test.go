@@ -12,8 +12,8 @@ func TestEmbeddedMigrationsAreWellFormed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Migrations: %v", err)
 	}
-	if len(all) != 5 {
-		t.Fatalf("got %d migrations, want 5 (0001 core, 0002 balances/guard, 0003 outbox, 0004 holds, 0005 reversals)", len(all))
+	if len(all) != 6 {
+		t.Fatalf("got %d migrations, want 6 (0001 core, 0002 balances/guard, 0003 outbox, 0004 holds, 0005 reversals, 0006 webhooks)", len(all))
 	}
 	for i, m := range all {
 		if m.Version != i+1 {
@@ -28,7 +28,7 @@ func TestEmbeddedMigrationsAreWellFormed(t *testing.T) {
 	}
 	// The schema's load-bearing pieces, pinned so a careless edit to
 	// the SQL is caught in review rather than in production.
-	joined := all[0].Up + all[1].Up + all[2].Up + all[3].Up + all[4].Up
+	joined := all[0].Up + all[1].Up + all[2].Up + all[3].Up + all[4].Up + all[5].Up
 	for _, want := range []string{
 		"CREATE TABLE accounts",
 		"CREATE TABLE transactions",
@@ -54,6 +54,16 @@ func TestEmbeddedMigrationsAreWellFormed(t *testing.T) {
 		"CREATE TRIGGER reversals_within_original",
 		"BEFORE INSERT ON reversals",
 		"already_refunded + NEW.amount_minor > original_amount",
+		"CREATE TABLE webhook_endpoints",
+		"secret_ref  TEXT CHECK (secret_ref IS NULL OR secret_ref <> '')",
+		"event_types TEXT[] NOT NULL DEFAULT '{}'",
+		"CREATE TABLE webhook_deliveries",
+		"REFERENCES webhook_endpoints(id) ON DELETE RESTRICT",
+		"REFERENCES outbox_events(id) ON DELETE RESTRICT",
+		"CHECK (status IN ('pending', 'delivered', 'failed', 'dead'))",
+		"UNIQUE (endpoint_id, event_id)",
+		"CHECK ((status = 'delivered') = (delivered_at IS NOT NULL))",
+		"WHERE status IN ('pending', 'failed')",
 	} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("embedded migrations missing %q", want)
@@ -71,6 +81,10 @@ func TestEmbeddedMigrationsAreWellFormed(t *testing.T) {
 	if !strings.Contains(all[4].Down, "DROP TABLE IF EXISTS reversals") ||
 		!strings.Contains(all[4].Down, "DROP TRIGGER IF EXISTS reversals_within_original") {
 		t.Fatal("0005 down must drop the reversal guard and table")
+	}
+	if !strings.Contains(all[5].Down, "DROP TABLE IF EXISTS webhook_deliveries") ||
+		!strings.Contains(all[5].Down, "DROP TABLE IF EXISTS webhook_endpoints") {
+		t.Fatal("0006 down must drop the webhook delivery log and endpoints")
 	}
 }
 
