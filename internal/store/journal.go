@@ -57,6 +57,15 @@ const (
 	// atomically — and can recompute the fee from the rule to prove
 	// the journal was not tampered with.
 	RecordTransactionWithFee = "transaction_with_fee"
+	// TransactionWithFX (Day 10): one record carries the FX
+	// conversion, the quote snapshot (rate as exact
+	// numerator/denominator) and both balanced legs (from-
+	// currency entries in Entries, to-currency entries in
+	// ToEntries), so recovery restores the conversion and both
+	// money movements atomically — and can recompute the
+	// converted amount from the rate to prove the journal was
+	// not tampered with.
+	RecordTransactionWithFX = "transaction_with_fx"
 )
 
 var (
@@ -95,27 +104,48 @@ type Entry struct {
 // DestinationID (the payee), FeeAccountID, TxID, IdempotencyKey
 // (the client's fee key), Currency, Amount (the principal),
 // FeeAmount (the charged fee), FeeRule (the rule snapshot) and the
-// balanced Entries.
+// balanced Entries. transaction_with_fx uses FXConversionID,
+// AccountID (payer), DestinationID (payee), ClearingFromID,
+// ClearingToID, TxID (from leg), SecondTxID (to leg),
+// IdempotencyKey (the client's FX key), Currency (from),
+// ToCurrency, Amount (from amount), ConvertedAmount,
+// QuoteID, QuoteSource, RateNumerator, RateDenominator,
+// Rounding, QuoteIssuedAt, QuoteExpiresAt, Entries (from
+// leg) and ToEntries (to leg).
 type Record struct {
-	Type           string     `json:"type"`
-	AccountID      string     `json:"account_id,omitempty"`
-	DestinationID  string     `json:"destination_id,omitempty"`
-	HoldID         string     `json:"hold_id,omitempty"`
-	ReversalID     string     `json:"reversal_id,omitempty"`
-	OriginalTxID   string     `json:"original_tx_id,omitempty"`
-	FeeChargeID    string     `json:"fee_charge_id,omitempty"`
-	FeeAccountID   string     `json:"fee_account_id,omitempty"`
-	TxID           string     `json:"tx_id,omitempty"`
-	IdempotencyKey string     `json:"idempotency_key,omitempty"`
-	Currency       string     `json:"currency,omitempty"`
-	Amount         int64      `json:"amount_minor,omitempty"`
-	FeeAmount      int64      `json:"fee_amount_minor,omitempty"`
-	FeeRule        *FeeRule   `json:"fee_rule,omitempty"`
-	Entries        []Entry    `json:"entries,omitempty"`
-	Reason         string     `json:"reason,omitempty"`
-	FullRemaining  bool       `json:"full_remaining,omitempty"`
-	ExpiresAt      *time.Time `json:"expires_at,omitempty"`
-	Timestamp      time.Time  `json:"timestamp"`
+	Type            string     `json:"type"`
+	AccountID       string     `json:"account_id,omitempty"`
+	DestinationID   string     `json:"destination_id,omitempty"`
+	HoldID          string     `json:"hold_id,omitempty"`
+	ReversalID      string     `json:"reversal_id,omitempty"`
+	OriginalTxID    string     `json:"original_tx_id,omitempty"`
+	FeeChargeID     string     `json:"fee_charge_id,omitempty"`
+	FeeAccountID    string     `json:"fee_account_id,omitempty"`
+	TxID            string     `json:"tx_id,omitempty"`
+	IdempotencyKey  string     `json:"idempotency_key,omitempty"`
+	Currency        string     `json:"currency,omitempty"`
+	Amount          int64      `json:"amount_minor,omitempty"`
+	FeeAmount       int64      `json:"fee_amount_minor,omitempty"`
+	FeeRule         *FeeRule   `json:"fee_rule,omitempty"`
+	FXConversionID  string     `json:"fx_conversion_id,omitempty"`
+	ClearingFromID  string     `json:"clearing_from_id,omitempty"`
+	ClearingToID    string     `json:"clearing_to_id,omitempty"`
+	SecondTxID      string     `json:"second_tx_id,omitempty"`
+	ToCurrency      string     `json:"to_currency,omitempty"`
+	ConvertedAmount int64      `json:"converted_amount_minor,omitempty"`
+	QuoteID         string     `json:"quote_id,omitempty"`
+	QuoteSource     string     `json:"quote_source,omitempty"`
+	RateNumerator   string     `json:"rate_numerator,omitempty"`
+	RateDenominator string     `json:"rate_denominator,omitempty"`
+	Rounding        string     `json:"rounding,omitempty"`
+	QuoteIssuedAt   *time.Time `json:"quote_issued_at,omitempty"`
+	QuoteExpiresAt  *time.Time `json:"quote_expires_at,omitempty"`
+	ToEntries       []Entry    `json:"to_entries,omitempty"`
+	Entries         []Entry    `json:"entries,omitempty"`
+	Reason          string     `json:"reason,omitempty"`
+	FullRemaining   bool       `json:"full_remaining,omitempty"`
+	ExpiresAt       *time.Time `json:"expires_at,omitempty"`
+	Timestamp       time.Time  `json:"timestamp"`
 }
 
 // FeeRule mirrors ledger.FeeRule (minus Currency, which the record
