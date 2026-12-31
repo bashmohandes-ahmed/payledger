@@ -452,3 +452,48 @@ was verified — no placeholder features, no invented numbers.
 - files: 116 in repo (5 new today: fees.go, fees_test.go,
   fees_persistence_test.go, docs/fees.md, ADR 0008; 111 at Day 8),
   race-detector test suite green
+
+## Day 10 — 2026-12-31: FX conversion (expiring quotes, clearing-account legs)
+
+- Quotes (`internal/fx`): exact rational rates parsed digit by
+  digit (`1.085` = 217/200, never a float), strict parsing,
+  exact inverses, required source attribution, validity window
+  `[issued, expires)` capped at 1 hour; conversion refuses
+  expired/not-yet-valid quotes and same-currency pairs.
+  Conversion arithmetic is exact (`big.Int`) across ISO 4217
+  exponent differences (EUR→JPY, KWD→USD pinned in tests), with
+  explicit half-up/floor/ceil rounding recorded on the result;
+  zero results and int64 overflow are refused, never posted or
+  wrapped.
+- Ledger (`internal/ledger/fx.go`): `ConvertFX` posts two
+  balanced single-currency legs through FX clearing accounts
+  (payer −A / clearing-from +A; clearing-to −B / payee +B), so
+  the platform FX position is visible balances and no transaction
+  ever mixes currencies. Four distinct currency-matched accounts,
+  held-funds guard on the payer debit, idempotency mirroring
+  fees (retry returns the original even after quote expiry;
+  different parameters are `ErrFXKeyReused`; leg keys namespaced
+  `fx:<key>:from/:to`).
+- Durability: one `transaction_with_fx` journal record carries
+  the quote snapshot (rate as exact numerator/denominator), both
+  amounts and both legs, fsynced before balances move; recovery
+  recomputes the converted amount and rejects tampered amounts
+  or legs. Quote expiry is live-path only; recovery re-checks
+  quote shape/window.
+- Tests: rate parsing/inverse exactness, exponent differences,
+  rounding boundaries, zero/overflow refusal, expiry window
+  edges, quote validation, two-leg conservation, idempotent
+  retry after expiry, key-reuse conflicts, namespace collision,
+  same/unknown/wrong-currency accounts, holds guard, concurrent
+  conservation, journal recovery + tampered-record rejection.
+  Full suite green under `go vet` and `go test ./... -race`
+  (299 passing including subtests).
+- Honest limits: journal/in-memory mode only — no HTTP endpoint,
+  no Postgres FX tables (journal importer refuses FX journals
+  rather than dropping records), no rate feed (caller supplies
+  quotes), no spread/markup model (quote rate is the applied
+  rate, exactly), no conversion-reversal helper yet. See
+  `docs/fx.md`, ADR 0009.
+- files: 123 in repo (7 new today: internal/fx/fx.go + test,
+  ledger fx.go + 2 tests, docs/fx.md, ADR 0009; 116 at Day 9),
+  race-detector test suite green
