@@ -62,6 +62,16 @@ Money movement is unforgiving: balances must never drift, retries must never dou
   mode — no HTTP endpoint, Postgres wiring or rate feed yet —
   see [docs/fx.md](docs/fx.md).
 
+- **Limits & fraud checks** — per-account velocity limits
+  (sliding-window count and amount), single-transaction caps and
+  a hold-for-review queue with TTL: allow, hold or deny, with
+  stable machine-readable reasons. Held attempts count as
+  exposure until rejected/expired; velocity-denied retries do
+  not extend their own lockout. Idempotent evaluation,
+  caller-supplied time, overflow-safe sums. Currently a Go API
+  in in-memory mode — no HTTP endpoint or durable state yet —
+  see [docs/limits.md](docs/limits.md).
+
 ## Why Go
 
 Go is the language of payment and infrastructure teams at companies across Germany (fintech Berlin/Munich), Canada (Toronto/Waterloo) and the US: fast, statically typed, excellent concurrency, trivial deployment.
@@ -165,7 +175,7 @@ Full 30-day plan in [docs/ROADMAP.md](docs/ROADMAP.md); daily progress in
 - Day 8: webhooks — signed payloads, retry classification, delivery log ✅
 - Day 9: fees — configurable rules as explicit entries, never hidden adjustments ✅
 - Day 10: FX conversion — expiring quotes, exact rational rates, clearing-account legs ✅
-- Limits & fraud checks
+- Day 11: limits & fraud checks — velocity limits, hold-for-review queue ✅
 - Load tests with published numbers, OpenAPI spec, Docker/Kubernetes
 
 ## Author

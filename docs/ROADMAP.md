@@ -51,8 +51,13 @@ features, correctness before scale.
       recovery recomputation; journal/in-memory mode — no HTTP
       endpoint, Postgres wiring or rate feed yet, so none is
       claimed — see ADR 0009.)
-- [ ] Day 11 — Limits and fraud checks: per-account velocity limits,
+- [x] Day 11 — Limits and fraud checks: per-account velocity limits,
       configurable rules, hold-for-review state.
+      (Allow/hold/deny with stable reasons, sliding-window count and
+      amount velocity, review queue with TTL and reservation
+      release on reject/expiry, idempotent evaluation; in-memory —
+      no HTTP endpoint or durable state yet, so neither is claimed
+      — see ADR 0010.)
 - [ ] Day 12 — OpenAPI spec + generated reference docs; contract tests
       against the spec.
 - [ ] Day 13 — Go client SDK with idempotent-retry helpers.
