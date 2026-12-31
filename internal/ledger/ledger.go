@@ -16,6 +16,10 @@
 //   - Fees (Day 9, fees.go) charge a configurable rule on top of a
 //     payment as its own explicit entry to a fee account — never a
 //     hidden adjustment to the principal.
+//   - FX (Day 10, fx.go) converts between currencies as two
+//     balanced single-currency legs through FX clearing
+//     accounts at an exact rational quote rate — never a
+//     mixed-currency transaction, never a hidden spread.
 package ledger
 
 import (
@@ -101,6 +105,11 @@ type Ledger struct {
 	feeByKey map[string]string // client fee key -> fee charge ID
 	feeByTx  map[string]string // transaction ID -> fee charge ID
 	feeSeq   int
+	// FX (Day 10): conversion records, indexed by ID and by
+	// client idempotency key.
+	fxConversions map[string]*FXConversion
+	fxByKey       map[string]string // client FX key -> conversion ID
+	fxSeq         int
 	// now is the clock hold expiry reads. A field (not a direct
 	// time.Now call) so tests can move time without sleeping.
 	now func() time.Time
@@ -125,6 +134,8 @@ func New() *Ledger {
 		fees:               map[string]*FeeCharge{},
 		feeByKey:           map[string]string{},
 		feeByTx:            map[string]string{},
+		fxConversions:      map[string]*FXConversion{},
+		fxByKey:            map[string]string{},
 		now:                func() time.Time { return time.Now().UTC() },
 	}
 }
@@ -235,6 +246,9 @@ func (l *Ledger) applyRecovered(rec store.Record) error {
 
 	case store.RecordTransactionWithFee:
 		return l.applyRecoveredFee(rec)
+
+	case store.RecordTransactionWithFX:
+		return l.applyRecoveredFX(rec)
 
 	default:
 		return fmt.Errorf("unknown journal record type %q", rec.Type)
