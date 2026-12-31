@@ -9,7 +9,7 @@ Money movement is unforgiving: balances must never drift, retries must never dou
 - **Idempotency keys** — a retried payment is acknowledged, never applied twice.
 - **Append-only journal** — entries are immutable; corrections are reversing entries, preserving the full audit trail.
 - **Durable by default** — every mutation is write-ahead logged to an append-only journal file (CRC-checked, fsynced before acknowledgement) and replayed on startup, so balances and idempotency survive restarts and crashes.
-- **Multi-currency** — accounts are currency-scoped; cross-currency entries are rejected (FX is a separate, explicit step).
+- **Multi-currency** — accounts are currency-scoped; cross-currency entries are rejected (FX is a separate, explicit step, Day 10).
 - **Concurrency-safe** — a single mutex-guarded journal with race-detector-clean tests.
 - **Transactional outbox** (Postgres mode) — `account_opened`,
   `transaction_posted`, `hold_*` and `transaction_reversed` events
@@ -51,6 +51,16 @@ Money movement is unforgiving: balances must never drift, retries must never dou
   Idempotent per client key, journaled with the rule snapshot.
   Currently a Go API in journal/in-memory mode — no HTTP endpoint
   or Postgres wiring yet — see [docs/fees.md](docs/fees.md).
+
+- **FX conversion** — expiring rate quotes with exact rational
+  rates (never floats), explicit half-up/floor/ceil rounding,
+  converted as two balanced single-currency legs through FX
+  clearing accounts so the platform position is a visible
+  balance, never a hidden spread. Idempotent per client key,
+  journaled with the quote snapshot; recovery recomputes the
+  converted amount. Currently a Go API in journal/in-memory
+  mode — no HTTP endpoint, Postgres wiring or rate feed yet —
+  see [docs/fx.md](docs/fx.md).
 
 ## Why Go
 
@@ -154,7 +164,8 @@ Full 30-day plan in [docs/ROADMAP.md](docs/ROADMAP.md); daily progress in
 - Day 7: API hardening — API keys, request IDs, structured errors, rate limiting ✅
 - Day 8: webhooks — signed payloads, retry classification, delivery log ✅
 - Day 9: fees — configurable rules as explicit entries, never hidden adjustments ✅
-- FX conversion service, limits & fraud checks
+- Day 10: FX conversion — expiring quotes, exact rational rates, clearing-account legs ✅
+- Limits & fraud checks
 - Load tests with published numbers, OpenAPI spec, Docker/Kubernetes
 
 ## Author

@@ -44,8 +44,13 @@ features, correctness before scale.
       rules with min/max clamps and explicit rounding, journaled
       with the rule snapshot — no HTTP endpoint or Postgres wiring
       yet, so neither is claimed — see ADR 0008.)
-- [ ] Day 10 — FX conversion: rate quotes with expiry, conversion as a
+- [x] Day 10 — FX conversion: rate quotes with expiry, conversion as a
       balanced multi-currency transaction through FX clearing accounts.
+      (Exact rational rates, explicit rounding, two balanced
+      single-currency legs, journaled quote snapshot with
+      recovery recomputation; journal/in-memory mode — no HTTP
+      endpoint, Postgres wiring or rate feed yet, so none is
+      claimed — see ADR 0009.)
 - [ ] Day 11 — Limits and fraud checks: per-account velocity limits,
       configurable rules, hold-for-review state.
 - [ ] Day 12 — OpenAPI spec + generated reference docs; contract tests
