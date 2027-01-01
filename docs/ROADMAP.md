@@ -58,8 +58,14 @@ features, correctness before scale.
       release on reject/expiry, idempotent evaluation; in-memory —
       no HTTP endpoint or durable state yet, so neither is claimed
       — see ADR 0010.)
-- [ ] Day 12 — OpenAPI spec + generated reference docs; contract tests
+- [x] Day 12 — OpenAPI spec + generated reference docs; contract tests
       against the spec.
+      (OpenAPI 3.1 for the 13 existing operations, embedded and
+      served at GET /openapi.yaml with a generated GET /docs
+      reference, docs/api-reference.md generated and byte-checked;
+      contract tests drive every declared operation against the
+      real handlers. Fees/FX/limits absent until they get HTTP
+      endpoints — see ADR 0011.)
 - [ ] Day 13 — Go client SDK with idempotent-retry helpers.
 - [ ] Day 14 — TypeScript client SDK.
 - [ ] Day 15 — Python client SDK.

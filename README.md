@@ -62,6 +62,15 @@ Money movement is unforgiving: balances must never drift, retries must never dou
   mode — no HTTP endpoint, Postgres wiring or rate feed yet —
   see [docs/fx.md](docs/fx.md).
 
+- **OpenAPI contract** — `api/openapi.yaml` (OpenAPI 3.1) describes
+  every HTTP route that exists; the server serves its exact embedded
+  copy at `GET /openapi.yaml` and a generated reference at `GET /docs`
+  (both behind API-key auth), `docs/api-reference.md` is generated
+  from the spec, and contract tests drive every declared operation
+  against the real handlers so spec and server cannot drift. Fees,
+  FX and limits are absent until they get HTTP endpoints — see
+  [docs/openapi.md](docs/openapi.md).
+
 - **Limits & fraud checks** — per-account velocity limits
   (sliding-window count and amount), single-transaction caps and
   a hold-for-review queue with TTL: allow, hold or deny, with
@@ -176,7 +185,8 @@ Full 30-day plan in [docs/ROADMAP.md](docs/ROADMAP.md); daily progress in
 - Day 9: fees — configurable rules as explicit entries, never hidden adjustments ✅
 - Day 10: FX conversion — expiring quotes, exact rational rates, clearing-account legs ✅
 - Day 11: limits & fraud checks — velocity limits, hold-for-review queue ✅
-- Load tests with published numbers, OpenAPI spec, Docker/Kubernetes
+- Day 12: OpenAPI spec + generated reference docs, contract tests ✅
+- Load tests with published numbers, Docker/Kubernetes
 
 ## Author
 
