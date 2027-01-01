@@ -539,3 +539,47 @@ was verified — no placeholder features, no invented numbers.
 - files: 127 in repo (4 new today: internal/limits/limits.go +
   test, docs/limits.md, ADR 0010; 123 at Day 10),
   race-detector test suite green
+
+## Day 12 — 2027-01-01: OpenAPI spec, generated reference, contract tests
+
+- Spec: `api/openapi.yaml`, OpenAPI 3.1, 13 operations — every
+  route that exists (health, spec, docs, accounts, balance,
+  transactions, reversals, holds) with bearer API-key security,
+  request/response schemas, idempotency semantics and stable
+  error codes documented per operation. Fees, FX and limits are
+  absent until they get HTTP endpoints, and the spec says so
+  instead of documenting vapour.
+- Serving: the spec is embedded (`internal/openapi`, go:embed)
+  and served byte-for-byte at `GET /openapi.yaml`; `GET /docs`
+  renders the reference from it server-side — no JavaScript, no
+  external assets, warm dark palette, CSP allowing only its
+  inline stylesheet. Both sit behind the same API-key auth as
+  every non-health route; fail-closed stays the posture.
+- Generated reference: `docs/api-reference.md` is produced by
+  `cmd/payledger-apidocs` (`-check` for staleness) from a small
+  dependency-free line parser over the spec's known shape. The
+  committed file is compared byte-for-byte in tests, the
+  canonical and embedded spec copies must stay identical, and
+  every `$ref` must resolve — SDK generators downstream never
+  meet a dangling reference.
+- Contract tests drive every declared operation against the
+  real handlers: observed status must be declared in the spec,
+  required response fields must exist, every spec operation
+  must have a contract call, and the structured error shape
+  `{error:{code,message,request_id}}` with stable codes is
+  pinned for 400/404/405/422. Adding a spec route without
+  testing it — or documenting one the server lacks — fails the
+  suite. Full suite green under `go vet` and
+  `go test ./... -race` (324 passing including subtests,
+  9 new test functions).
+- Honest limits: the parser is not a general YAML/OpenAPI
+  validator — it checks the structure this repo relies on and
+  fails loudly on a reformat it cannot read; full schema
+  validation arrives with the Day 13–15 SDK generators. The
+  spec documents observed behaviour including compatibility
+  quirks (`balance_minor` beside `posted_minor`). See
+  `docs/openapi.md`, ADR 0011.
+- files: 136 in repo (9 new today: api/openapi.yaml, embedded
+  copy, internal/openapi ×2, cmd/payledger-apidocs,
+  contract test, docs/api-reference.md, docs/openapi.md,
+  ADR 0011; 127 at Day 11), race-detector test suite green
