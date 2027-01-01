@@ -11,6 +11,7 @@ import (
 
 	"github.com/bashmohandes-ahmed/payledger/internal/apimiddleware"
 	"github.com/bashmohandes-ahmed/payledger/internal/ledger"
+	"github.com/bashmohandes-ahmed/payledger/internal/openapi"
 	"github.com/bashmohandes-ahmed/payledger/internal/pgstore"
 )
 
@@ -37,6 +38,12 @@ import (
 //	GET  /v1/holds/{id}                read one hold
 //	GET  /v1/accounts/{id}/balance     posted / held / available
 //
+// OpenAPI contract (Day 12): GET /openapi.yaml serves the exact
+// spec this build implements; GET /docs renders the reference
+// from it. Both sit behind the same API-key auth as every
+// non-health route — the contract is for key holders, and
+// fail-closed stays the posture. See docs/openapi.md.
+//
 // Refunds and reversals (Day 6):
 //
 //	POST /v1/transactions/{id}/reversals  refund all/part of a transaction
@@ -52,6 +59,35 @@ func newMux(l ledgerService) http.Handler {
 	// concern. Open (no key, no rate limit) via apimiddleware.
 	mux.HandleFunc("GET "+apimiddleware.HealthPath, func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]string{"status": "ok"})
+	})
+
+	mux.HandleFunc("GET /openapi.yaml", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/yaml; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(openapi.Spec())
+	})
+
+	mux.HandleFunc("GET /docs", func(w http.ResponseWriter, r *http.Request) {
+		page, err := openapi.RenderReferenceHTML()
+		if err != nil {
+			// A spec the generator cannot read is a build bug;
+			// fail as a generic 500, never serve partial docs.
+			log.Printf("payledger request_id=%s docs render: %v",
+				apimiddleware.RequestIDFromContext(r.Context()), err)
+			apimiddleware.WriteError(w, r, http.StatusInternalServerError,
+				apimiddleware.CodeInternal, "internal error")
+			return
+		}
+		// The one HTML page this API serves. apimiddleware's
+		// deny-all CSP is right for JSON; this page needs its
+		// inline stylesheet and nothing else — no scripts, no
+		// external assets, no framing.
+		w.Header().Set("Content-Security-Policy",
+			"default-src 'none'; style-src 'unsafe-inline'; "+
+				"base-uri 'none'; frame-ancestors 'none'")
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(page))
 	})
 
 	mux.HandleFunc("POST /v1/accounts", func(w http.ResponseWriter, r *http.Request) {
@@ -233,6 +269,8 @@ func newMux(l ledgerService) http.Handler {
 	// else instead of net/http's plain text.
 	for path, allow := range map[string]string{
 		apimiddleware.HealthPath:          "GET",
+		"/openapi.yaml":                   "GET",
+		"/docs":                           "GET",
 		"/v1/accounts":                    "POST",
 		"/v1/transactions":                "POST",
 		"/v1/accounts/{id}/balance":       "GET",
