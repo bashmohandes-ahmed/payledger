@@ -1,0 +1,789 @@
+openapi: 3.1.0
+info:
+  title: PayLedger API
+  version: 0.12.0
+  description: |
+    Double-entry payment ledger. Amounts cross the wire as integer
+    minor units (amount_minor / balance_minor), never floats.
+    Every mutating payment call takes a client idempotency_key:
+    a retry with the same key and the same parameters returns the
+    original result with duplicate: true; the same key with
+    different parameters is a 409 conflict. Errors are structured
+    and stable: clients branch on error.code, never on message
+    text. This spec describes the HTTP surface that exists today;
+    fees, FX and limits are Go APIs without HTTP endpoints yet and
+    are deliberately absent rather than documented as if shipped.
+  license:
+    name: MIT
+servers:
+  - url: http://localhost:8080
+    description: Local development server
+security:
+  - bearerAuth: []
+tags:
+  - name: accounts
+    description: Currency-scoped ledger accounts
+  - name: transactions
+    description: Balanced double-entry postings
+  - name: holds
+    description: Two-phase authorisations (reserve, capture, release)
+  - name: reversals
+    description: Refunds as reversing entries linked to the original
+  - name: meta
+    description: Liveness and API reference
+paths:
+  /healthz:
+    get:
+      tags: [meta]
+      summary: Liveness probe
+      operationId: getHealth
+      security: []
+      description: |
+        Open (no API key, no rate limit). Liveness only: it does
+        not probe the store, so a slow disk cannot get a healthy
+        process killed.
+      responses:
+        '200':
+          description: Process is up
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+  /openapi.yaml:
+    get:
+      tags: [meta]
+      summary: This OpenAPI specification
+      operationId: getOpenAPISpec
+      description: |
+        The exact spec bytes this server was built with, behind
+        the same API-key auth as every other non-health route.
+      responses:
+        '200':
+          description: OpenAPI 3.1 YAML document
+          content:
+            application/yaml:
+              schema:
+                type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /docs:
+    get:
+      tags: [meta]
+      summary: Human-readable API reference
+      operationId: getDocs
+      description: |
+        Server-rendered reference generated from this spec. No
+        JavaScript, no external assets.
+      responses:
+        '200':
+          description: HTML reference page
+          content:
+            text/html:
+              schema:
+                type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /v1/accounts:
+    post:
+      tags: [accounts]
+      summary: Open an account
+      operationId: openAccount
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OpenAccountRequest'
+            example:
+              id: alice
+              currency: EUR
+      responses:
+        '201':
+          description: Account opened
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Account'
+        '400':
+          $ref: '#/components/responses/InvalidJSON'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          description: Account id already exists (account_exists)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /v1/accounts/{id}/balance:
+    get:
+      tags: [accounts]
+      summary: Read posted, held and available balance
+      operationId: getBalance
+      parameters:
+        - $ref: '#/components/parameters/AccountId'
+      responses:
+        '200':
+          description: Balances in integer minor units
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Balance'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Unknown account (unknown_account)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /v1/transactions:
+    post:
+      tags: [transactions]
+      summary: Post a balanced transaction
+      operationId: postTransaction
+      description: |
+        Entries must sum to zero in one currency. Idempotent per
+        idempotency_key: a retry returns the original transaction
+        id with duplicate: true and moves no money twice.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PostTransactionRequest'
+            example:
+              idempotency_key: pay-123
+              currency: EUR
+              entries:
+                - account: alice
+                  amount: -2500
+                - account: bob
+                  amount: 2500
+      responses:
+        '201':
+          description: Posted (or duplicate retry acknowledged)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PostTransactionResponse'
+        '400':
+          $ref: '#/components/responses/InvalidJSON'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: An entry names an unknown account (unknown_account)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: Unbalanced, zero-amount, empty or currency-mismatched entries
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /v1/transactions/{id}:
+    get:
+      tags: [transactions]
+      summary: Read a transaction and its refund position
+      operationId: getTransaction
+      parameters:
+        - $ref: '#/components/parameters/TransactionId'
+      responses:
+        '200':
+          description: Transaction plus refunded/remaining amounts
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Transaction'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Unknown transaction (unknown_transaction)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /v1/transactions/{id}/reversals:
+    post:
+      tags: [reversals]
+      summary: Refund all or part of a transaction
+      operationId: createReversal
+      description: |
+        A refund is a new balanced reversing transaction linked to
+        the original, never an edit. Omit amount_minor (or 0) to
+        refund everything that remains; partial refunds accumulate
+        against a cumulative cap. Idempotent per idempotency_key.
+      parameters:
+        - $ref: '#/components/parameters/TransactionId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateReversalRequest'
+            example:
+              idempotency_key: refund-1
+              amount_minor: 1000
+              reason: item returned
+      responses:
+        '201':
+          description: Reversal posted (or duplicate retry acknowledged)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Reversal'
+        '400':
+          $ref: '#/components/responses/InvalidJSON'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Unknown transaction (unknown_transaction)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Key reused with different parameters, or original is itself a reversal
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: Amount exceeds what remains refundable, or partial reversal unsupported
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /v1/reversals/{id}:
+    get:
+      tags: [reversals]
+      summary: Read one reversal and the refund position
+      operationId: getReversal
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Reversal id returned when the refund was created
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Reversal plus the original's refund position
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Reversal'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Unknown reversal (unknown_reversal)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /v1/holds:
+    post:
+      tags: [holds]
+      summary: Reserve funds (phase one)
+      operationId: reserveHold
+      description: |
+        Reserves amount_minor of the account's available balance
+        for the destination. Posted balance does not move until
+        capture. Idempotent per idempotency_key.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReserveHoldRequest'
+            example:
+              idempotency_key: auth-1
+              account: bob
+              destination: alice
+              amount_minor: 1000
+      responses:
+        '201':
+          description: Hold active (or duplicate retry acknowledged)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Hold'
+        '400':
+          $ref: '#/components/responses/InvalidJSON'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Unknown account or destination (unknown_account)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: Invalid amount, same-account hold, expiry in the past, or insufficient available balance
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /v1/holds/{id}:
+    get:
+      tags: [holds]
+      summary: Read one hold
+      operationId: getHold
+      parameters:
+        - $ref: '#/components/parameters/HoldId'
+      responses:
+        '200':
+          description: Current hold state
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Hold'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Unknown hold (unknown_hold)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /v1/holds/{id}/capture:
+    post:
+      tags: [holds]
+      summary: Capture all or part of a hold (phase two)
+      operationId: captureHold
+      description: |
+        Omit amount_minor (or 0) to capture the full hold; a
+        smaller amount captures part and releases the remainder.
+        Capture posts a real balanced transaction. Idempotent per
+        idempotency_key.
+      parameters:
+        - $ref: '#/components/parameters/HoldId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CaptureHoldRequest'
+            example:
+              idempotency_key: cap-1
+              amount_minor: 400
+      responses:
+        '201':
+          description: Captured (or duplicate retry acknowledged)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Hold'
+        '400':
+          $ref: '#/components/responses/InvalidJSON'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Unknown hold (unknown_hold)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Hold already settled, or capture key reused with different parameters
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: Capture amount exceeds the hold
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /v1/holds/{id}/release:
+    post:
+      tags: [holds]
+      summary: Release a hold without moving money
+      operationId: releaseHold
+      description: |
+        Releasing an already-released hold is acknowledged with
+        duplicate: true; releasing a captured or expired hold is
+        a 409 conflict.
+      parameters:
+        - $ref: '#/components/parameters/HoldId'
+      responses:
+        '200':
+          description: Released (or duplicate release acknowledged)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Hold'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Unknown hold (unknown_hold)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Hold already captured or expired (hold_not_active)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: |
+        Labelled API key (PAYLEDGER_API_KEYS). The X-API-Key header
+        is accepted as an alternative. Only SHA-256 digests are
+        stored server-side. Startup is fail-closed: no keys and no
+        explicit dev opt-in means the server refuses to serve.
+  parameters:
+    AccountId:
+      name: id
+      in: path
+      required: true
+      description: Account id chosen when the account was opened
+      schema:
+        type: string
+    TransactionId:
+      name: id
+      in: path
+      required: true
+      description: Transaction id returned when it was posted
+      schema:
+        type: string
+    HoldId:
+      name: id
+      in: path
+      required: true
+      description: Hold id returned when it was reserved
+      schema:
+        type: string
+  responses:
+    InvalidJSON:
+      description: Body is not a single valid JSON object (invalid_json), or exceeds 1 MiB (request_too_large, 413)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Unauthorized:
+      description: Missing or invalid API key (unauthorized)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    ValidationFailed:
+      description: Required field missing or invalid (validation_failed and domain codes)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    RateLimited:
+      description: Per-key token bucket exhausted (rate_limited); honour Retry-After
+      headers:
+        Retry-After:
+          description: Seconds to wait before retrying
+          schema:
+            type: integer
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+  schemas:
+    Health:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          example: ok
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message, request_id]
+          properties:
+            code:
+              type: string
+              description: Stable machine-readable code; branch on this
+              example: unknown_account
+            message:
+              type: string
+              description: Human-readable; never contains wrapped detail such as balances
+            request_id:
+              type: string
+              description: Quote this in bug reports; it keys the server log line
+    OpenAccountRequest:
+      type: object
+      required: [id, currency]
+      properties:
+        id:
+          type: string
+          minLength: 1
+        currency:
+          type: string
+          description: ISO 4217 code; accounts are currency-scoped
+          example: EUR
+    Account:
+      type: object
+      required: [id, currency]
+      properties:
+        id:
+          type: string
+        currency:
+          type: string
+    Entry:
+      type: object
+      required: [account, amount]
+      properties:
+        account:
+          type: string
+        amount:
+          type: integer
+          format: int64
+          description: Minor units; negative debits the account, positive credits it; never zero
+    PostTransactionRequest:
+      type: object
+      required: [idempotency_key, currency, entries]
+      properties:
+        idempotency_key:
+          type: string
+          minLength: 1
+          description: Client retry token; reuse with same parameters is a duplicate, with different parameters a conflict where the operation defines one
+        currency:
+          type: string
+          example: EUR
+        entries:
+          type: array
+          minItems: 2
+          items:
+            $ref: '#/components/schemas/Entry'
+          description: Must sum to exactly zero
+    PostTransactionResponse:
+      type: object
+      required: [id, duplicate]
+      properties:
+        id:
+          type: string
+        duplicate:
+          type: boolean
+          description: True when this idempotency_key was already posted
+    Balance:
+      type: object
+      required: [account, currency, balance_minor, posted_minor, held_minor, available_minor]
+      properties:
+        account:
+          type: string
+        currency:
+          type: string
+        balance_minor:
+          type: integer
+          format: int64
+          description: Posted balance (original Day 1 field, kept for compatibility)
+        posted_minor:
+          type: integer
+          format: int64
+        held_minor:
+          type: integer
+          format: int64
+          description: Sum of active holds against this account
+        available_minor:
+          type: integer
+          format: int64
+          description: posted_minor minus held_minor
+    ReserveHoldRequest:
+      type: object
+      required: [idempotency_key, account, destination, amount_minor]
+      properties:
+        idempotency_key:
+          type: string
+          minLength: 1
+        account:
+          type: string
+          description: Account whose available balance is reserved
+        destination:
+          type: string
+          description: Account credited on capture
+        amount_minor:
+          type: integer
+          format: int64
+          minimum: 1
+        expires_at:
+          type: string
+          format: date-time
+          description: Optional RFC 3339 expiry; must be in the future
+    CaptureHoldRequest:
+      type: object
+      required: [idempotency_key]
+      properties:
+        idempotency_key:
+          type: string
+          minLength: 1
+        amount_minor:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Omit or 0 to capture the full hold
+    Hold:
+      type: object
+      required: [id, account, destination, amount_minor, captured_amount_minor, currency, state, created_at, duplicate]
+      properties:
+        id:
+          type: string
+        account:
+          type: string
+        destination:
+          type: string
+        amount_minor:
+          type: integer
+          format: int64
+        captured_amount_minor:
+          type: integer
+          format: int64
+        currency:
+          type: string
+        state:
+          type: string
+          enum: [active, captured, released, expired]
+        created_at:
+          type: string
+          format: date-time
+        expires_at:
+          type: string
+          format: date-time
+        settled_at:
+          type: string
+          format: date-time
+        capture_transaction_id:
+          type: string
+          description: Present once captured
+        duplicate:
+          type: boolean
+    CreateReversalRequest:
+      type: object
+      required: [idempotency_key]
+      properties:
+        idempotency_key:
+          type: string
+          minLength: 1
+        amount_minor:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Omit or 0 to refund everything that remains
+        reason:
+          type: string
+          description: Optional operator/customer reason, stored on the reversal
+    Reversal:
+      type: object
+      required: [id, original_transaction_id, transaction_id, amount_minor, currency, entries, original_amount_minor, refunded_amount_minor, remaining_refundable_minor, created_at, duplicate]
+      properties:
+        id:
+          type: string
+        original_transaction_id:
+          type: string
+        transaction_id:
+          type: string
+          description: The reversing transaction that moved the money back
+        amount_minor:
+          type: integer
+          format: int64
+        currency:
+          type: string
+        entries:
+          type: array
+          items:
+            $ref: '#/components/schemas/Entry'
+        original_amount_minor:
+          type: integer
+          format: int64
+        refunded_amount_minor:
+          type: integer
+          format: int64
+          description: Cumulative refunded after this reversal
+        remaining_refundable_minor:
+          type: integer
+          format: int64
+        reason:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        duplicate:
+          type: boolean
+    Transaction:
+      type: object
+      required: [id, currency, entries, created_at, original_amount_minor, refunded_amount_minor, remaining_refundable_minor, is_reversal, reversals]
+      properties:
+        id:
+          type: string
+        currency:
+          type: string
+        entries:
+          type: array
+          items:
+            $ref: '#/components/schemas/Entry'
+        created_at:
+          type: string
+          format: date-time
+        original_amount_minor:
+          type: integer
+          format: int64
+        refunded_amount_minor:
+          type: integer
+          format: int64
+        remaining_refundable_minor:
+          type: integer
+          format: int64
+        is_reversal:
+          type: boolean
+        reversal_id:
+          type: string
+          description: Present when this transaction is itself a reversal
+        reversal_of_transaction_id:
+          type: string
+        reversals:
+          type: array
+          description: Refunds issued against this transaction, oldest first
+          items:
+            type: object
+            required: [id, transaction_id, amount_minor, created_at]
+            properties:
+              id:
+                type: string
+              transaction_id:
+                type: string
+              amount_minor:
+                type: integer
+                format: int64
+              reason:
+                type: string
+              created_at:
+                type: string
+                format: date-time
