@@ -583,3 +583,32 @@ was verified — no placeholder features, no invented numbers.
   copy, internal/openapi ×2, cmd/payledger-apidocs,
   contract test, docs/api-reference.md, docs/openapi.md,
   ADR 0011; 127 at Day 11), race-detector test suite green
+
+## Day 13 — 2027-01-02: Go client SDK with idempotent-retry helpers
+
+- `sdk/payledger`: typed client for all 13 OpenAPI operations
+  (health, accounts, transactions + `Transfer` helper, balances,
+  holds reserve/capture/release/get, reversals, transaction
+  reads), bearer-key auth, path escaping, capped response reads,
+  integer minor units throughout. Runnable example in
+  `examples/go-client`.
+- Retry safety by construction: a request is retried only when
+  replay cannot double-apply — GETs, mutations carrying an
+  idempotency key (generated once per call when empty, reused
+  across attempts), and server-idempotent hold release.
+  `OpenAccount` is never retried (its replay error would hide
+  whether the first call succeeded). Triggers: network errors,
+  429, 502/503/504; domain 4xx and plain 500 return immediately.
+  Exponential backoff with jitter, `Retry-After` wins (capped),
+  context cancels sleeps. Errors are `*APIError` with the
+  server's stable code + request id; `IsCode` for branching.
+- Tests: 8 new SDK tests against httptest servers (same-key
+  retry, generated-key stability, 422 not retried + code
+  exposed, OpenAccount single attempt, Retry-After cap, context
+  cancel, hold lifecycle + escaping, key uniqueness). Full
+  suite green under `go vet` and `go test ./... -race`
+  (332 passing including subtests, 324 at Day 12).
+- Honest limits: hand-written against the spec (no codegen),
+  only HTTP operations that exist (fees/FX/limits still have no
+  endpoints), no SDK-imposed timeout — callers use context.
+  See docs/go-sdk.md, ADR 0012.

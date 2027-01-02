@@ -186,6 +186,9 @@ Full 30-day plan in [docs/ROADMAP.md](docs/ROADMAP.md); daily progress in
 - Day 10: FX conversion — expiring quotes, exact rational rates, clearing-account legs ✅
 - Day 11: limits & fraud checks — velocity limits, hold-for-review queue ✅
 - Day 12: OpenAPI spec + generated reference docs, contract tests ✅
+- Day 13: Go client SDK (`sdk/payledger`) — typed client for every
+  operation, idempotent-retry helpers that only replay what the
+  server can dedupe, structured `APIError` codes ✅
 - Load tests with published numbers, Docker/Kubernetes
 
 ## Author

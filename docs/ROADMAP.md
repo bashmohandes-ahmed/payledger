@@ -66,7 +66,13 @@ features, correctness before scale.
       contract tests drive every declared operation against the
       real handlers. Fees/FX/limits absent until they get HTTP
       endpoints — see ADR 0011.)
-- [ ] Day 13 — Go client SDK with idempotent-retry helpers.
+- [x] Day 13 — Go client SDK with idempotent-retry helpers.
+      (Typed client for all 13 operations in `sdk/payledger`;
+      retries only where replay cannot double-apply — GETs,
+      idempotency-keyed mutations with the same key across
+      attempts, idempotent hold release; OpenAccount never
+      retried. 429/502/503/504 + network errors, Retry-After
+      honoured, domain 4xx immediate — see ADR 0012.)
 - [ ] Day 14 — TypeScript client SDK.
 - [ ] Day 15 — Python client SDK.
 - [ ] Day 16 — CLI tool: accounts, posting, balance, journal inspection
