@@ -191,3 +191,11 @@ Full 30-day plan in [docs/ROADMAP.md](docs/ROADMAP.md); daily progress in
 ## Author
 
 Ahmed Farag — https://bashmohandes-ahmed.github.io/
+
+## Contributing
+
+Issues and pull requests are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md)
+for setup and test commands. New here? Start with a
+[good first issue](https://github.com/bashmohandes-ahmed/payledger/labels/good%20first%20issue):
+small, scoped tasks with acceptance criteria in the issue body. Please comment
+on the issue before starting so work is not duplicated.
